@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Jemný prostorový stín pod oběma 3D bublinami v bezpečné zóně 66x66 -->
+    <path
+        android:fillColor="#45000000"
+        android:pathData="M32,48 C32,41 38,36 45,36 L74,36 C81,36 86,41 86,48 L86,67 C86,74 81,79 74,79 L68,79 L60,86 L60,79 L45,79 C38,79 32,74 32,67 Z" />
+
+    <!-- Zadní zlatooranžová 3D bublina (vpravo dole) -->
+    <path android:pathData="M44,44 C44,38.5 48.5,34 54,34 L74,34 C79.5,34 84,38.5 84,44 L84,62 C84,67.5 79.5,72 74,72 L71,72 L76,81 L63,72 L54,72 C48.5,72 44,67.5 44,62 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="46"
+                android:startY="34"
+                android:endX="82"
+                android:endY="78"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFFC857" />
+                <item android:offset="0.55" android:color="#FFFF8C24" />
+                <item android:offset="1.0" android:color="#FFD9530F" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Horní lesk na zlaté bublině -->
+    <path
+        android:fillColor="#44FFFFFF"
+        android:pathData="M52,37 L74,37 C77.5,37 80.5,39.5 81,43 L48,43 C48.5,39.5 50,37 52,37 Z" />
+
+    <!-- 3D stín přední tyrkysové bubliny -->
+    <path
+        android:fillColor="#4000101C"
+        android:pathData="M26,39 C26,33 31,28 37,28 L61,28 C67,28 72,33 72,39 L72,58 C72,64 67,69 61,69 L44,69 L33,78 L35,69 L37,69 C31,69 26,64 26,58 Z" />
+
+    <!-- Přední tyrkysově modrá 3D bublina (vlevo nahoře) -->
+    <path android:pathData="M24,36 C24,30.5 28.5,26 34,26 L59,26 C64.5,26 69,30.5 69,36 L69,55 C69,60.5 64.5,65 59,65 L42,65 L31,74 L33,65 C28,64.5 24,60.2 24,55 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="26"
+                android:startY="26"
+                android:endX="67"
+                android:endY="68"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF67ECFF" />
+                <item android:offset="0.5" android:color="#FF00B4DB" />
+                <item android:offset="1.0" android:color="#FF006B99" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Horní skleněný odlesk na tyrkysové bublině -->
+    <path android:pathData="M29,34 C29,31 31.5,29 35,29 L58,29 C61.5,29 64,31 64,34 L64,38 C52,41 40,41 29,38 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="46"
+                android:startY="29"
+                android:endX="46"
+                android:endY="40"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#75FFFFFF" />
+                <item android:offset="1.0" android:color="#05FFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Čisté 3D obousměrné šipky uvnitř bubliny (zcela bez písmen) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M35,41 L51,41 L51,37 L58,43 L51,49 L51,45 L35,45 Z" />
+    <path
+        android:fillColor="#E6E0F9FF"
+        android:pathData="M58,50 L42,50 L42,46 L35,52 L42,58 L42,54 L58,54 Z" />
+</vector>

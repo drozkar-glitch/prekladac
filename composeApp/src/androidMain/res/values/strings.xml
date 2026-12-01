@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Překladač PM</string>
+    <string name="process_text_label">Přeložit PM</string>
+    <string name="accessibility_service_description">Umožňuje číst text příchozích zpráv ve WhatsAppu nebo SMS a nahrazovat rozepsaný český text překladem přes Gemini API přímo nad klávesnicí 4x3.</string>
+</resources>
