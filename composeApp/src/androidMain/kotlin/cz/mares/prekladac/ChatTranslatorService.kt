@@ -91,8 +91,11 @@ class ChatTranslatorService : AccessibilityService() {
 
     private var lastSnapshotHash: Int = 0
     private var cachedForeignLangCode: String? = null
-    private var cachedHasComposeField: Boolean = false
     private var cachedConversationKey: String = ""
+
+    private val quoteSplitRegex = Regex(
+        """(\n\s*-{3,}\s*(?:Původní zpráva|Original [Mm]essage|Ursprüngliche Nachricht|Wiadomość oryginalna)\s*-{3,}[\s\S]*$)"""
+    )
 
     private val inspectRunnable = Runnable {
         performSmartScreenEvaluation()
@@ -117,14 +120,28 @@ class ChatTranslatorService : AccessibilityService() {
         super.onCreate()
         AndroidAppContext.init(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        ensureSamsungEmailEnabledOnce()
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         AndroidAppContext.init(this)
+        ensureSamsungEmailEnabledOnce()
         isServiceRunning = true
         activeInstance = this
         scheduleConversationCheck(immediate = true)
+    }
+
+    private fun ensureSamsungEmailEnabledOnce() {
+        val prefs = AndroidAppContext.prefs(this)
+        if (prefs.getBoolean("samsung_email_default_added_v1", false)) return
+        val current = PlatformBridge.loadSettings()
+        if ("com.samsung.android.email.provider" !in current.enabledPackages) {
+            PlatformBridge.saveSettings(
+                current.copy(enabledPackages = current.enabledPackages + "com.samsung.android.email.provider")
+            )
+        }
+        prefs.edit().putBoolean("samsung_email_default_added_v1", true).apply()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -202,13 +219,14 @@ class ChatTranslatorService : AccessibilityService() {
         if (immediate) {
             mainHandler.post(inspectRunnable)
         } else {
-            mainHandler.postDelayed(inspectRunnable, 260L)
+            mainHandler.postDelayed(inspectRunnable, 280L)
         }
     }
 
     private data class ChatScreenSnapshot(
         val pkg: String,
-        val hasComposeBox: Boolean,
+        val isEmailApp: Boolean,
+        val isActiveDetailOrComposer: Boolean,
         val headerTexts: List<String>,
         val incomingTexts: List<String>,
         val conversationKey: String,
@@ -251,17 +269,11 @@ class ChatTranslatorService : AccessibilityService() {
             return
         }
 
-        if (mode == BarTriggerMode.ALWAYS_IN_CHATS) {
-            val snap = captureChatSnapshot(currentForegroundPkg)
-            val dismissed = dismissedConversationKey != null && dismissedConversationKey == snap.conversationKey
-            applyBarVisibility(shouldShow = snap.hasComposeBox && !dismissed, settings = settings)
-            return
-        }
+        val isEmailApp = KnownChatApps.isEmailPackage(currentForegroundPkg)
+        val snapshot = captureScreenSnapshot(currentForegroundPkg, isEmailApp)
 
-        // Výchozí chytrý režim SMART_FOREIGN (pouze u cizinců)
-        val snapshot = captureChatSnapshot(currentForegroundPkg)
-        if (!snapshot.hasComposeBox) {
-            // V přehledu všech konverzací (bez řádku psaní) lištu nezobrazujeme
+        if (!snapshot.isActiveDetailOrComposer) {
+            // V seznamu doručené pošty nebo v přehledu konverzací lištu nezobrazujeme
             removeResultPopup()
             applyBarVisibility(shouldShow = false, settings = settings)
             return
@@ -269,6 +281,11 @@ class ChatTranslatorService : AccessibilityService() {
 
         if (dismissedConversationKey != null && dismissedConversationKey == snapshot.conversationKey) {
             applyBarVisibility(shouldShow = false, settings = settings)
+            return
+        }
+
+        if (mode == BarTriggerMode.ALWAYS_IN_CHATS) {
+            applyBarVisibility(shouldShow = true, settings = settings)
             return
         }
 
@@ -285,13 +302,13 @@ class ChatTranslatorService : AccessibilityService() {
             val detectedLang = withContext(Dispatchers.Default) {
                 OfflineForeignDetector.detectForeignLanguage(
                     context = this@ChatTranslatorService,
+                    isEmailApp = snapshot.isEmailApp,
                     headerTexts = snapshot.headerTexts,
                     incomingMessages = snapshot.incomingTexts
                 )
             }
             lastSnapshotHash = snapshot.snapshotHash
             cachedForeignLangCode = detectedLang
-            cachedHasComposeField = snapshot.hasComposeBox
             cachedConversationKey = snapshot.conversationKey
 
             val latestSettings = PlatformBridge.loadSettings()
@@ -323,6 +340,7 @@ class ChatTranslatorService : AccessibilityService() {
             lastAutoSwitchedConversationKey = conversationKey
             effectiveSettings = settings.copy(targetLangCode = detectedLang)
             PlatformBridge.saveSettings(effectiveSettings)
+            TranslatorTileService.requestSyncTile(this)
         } else if (lastAutoSwitchedConversationKey != conversationKey) {
             lastAutoSwitchedConversationKey = conversationKey
         }
@@ -340,9 +358,67 @@ class ChatTranslatorService : AccessibilityService() {
         }
     }
 
-    private fun captureChatSnapshot(pkg: String): ChatScreenSnapshot {
+    private fun captureScreenSnapshot(pkg: String, isEmailApp: Boolean): ChatScreenSnapshot {
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
+
+        if (isEmailApp) {
+            val headerBottomPx = dp(220)
+            val bottomCutoffPx = screenH - dp(44)
+
+            var hasCompose = false
+            var hasEmailWebView = false
+            var hasEmailDetailActions = false
+            val headerItems = ArrayList<Pair<String, Rect>>()
+            val bodyItems = ArrayList<ScreenMessageItem>()
+
+            for (root in getApplicationRoots()) {
+                walkTreeForEmailSnapshot(
+                    node = root,
+                    insideWebView = false,
+                    headerBottomPx = headerBottomPx,
+                    bottomCutoffPx = bottomCutoffPx,
+                    onEditableFound = { hasCompose = true },
+                    onWebViewFound = { hasEmailWebView = true },
+                    onDetailActionFound = { hasEmailDetailActions = true },
+                    headerOut = headerItems,
+                    bodyOut = bodyItems
+                )
+            }
+
+            val headers = headerItems
+                .sortedWith(compareBy<Pair<String, Rect>> { it.second.top }.thenBy { it.second.left })
+                .map { it.first }
+                .distinct()
+                .take(8)
+
+            val bodyParagraphs = bodyItems
+                .sortedWith(compareBy<ScreenMessageItem> { it.bounds.top }.thenBy { it.bounds.left })
+                .map { it.text }
+                .distinct()
+                .take(14)
+
+            val isOpenedOrCompose = hasCompose || hasEmailWebView || hasEmailDetailActions
+            val subjectKey = headers.firstOrNull { !it.contains('@') && it.length >= 3 }
+                ?: headers.firstOrNull().orEmpty()
+            val convKey = "$pkg|email|$subjectKey"
+
+            var hash = convKey.hashCode()
+            hash = 31 * hash + isOpenedOrCompose.hashCode()
+            hash = 31 * hash + headers.hashCode()
+            hash = 31 * hash + bodyParagraphs.hashCode()
+
+            return ChatScreenSnapshot(
+                pkg = pkg,
+                isEmailApp = true,
+                isActiveDetailOrComposer = isOpenedOrCompose,
+                headerTexts = headers,
+                incomingTexts = bodyParagraphs,
+                conversationKey = convKey,
+                snapshotHash = hash
+            )
+        }
+
         val headerBottomPx = dp(142)
         val bottomCutoffPx = screenH - dp(40)
 
@@ -351,7 +427,7 @@ class ChatTranslatorService : AccessibilityService() {
         val incomingItems = ArrayList<ScreenMessageItem>()
 
         for (root in getApplicationRoots()) {
-            walkTreeForSnapshot(
+            walkTreeForChatSnapshot(
                 node = root,
                 screenW = screenW,
                 headerBottomPx = headerBottomPx,
@@ -383,7 +459,8 @@ class ChatTranslatorService : AccessibilityService() {
 
         return ChatScreenSnapshot(
             pkg = pkg,
-            hasComposeBox = hasCompose,
+            isEmailApp = false,
+            isActiveDetailOrComposer = hasCompose,
             headerTexts = headers,
             incomingTexts = incoming,
             conversationKey = convKey,
@@ -391,7 +468,109 @@ class ChatTranslatorService : AccessibilityService() {
         )
     }
 
-    private fun walkTreeForSnapshot(
+    private fun walkTreeForEmailSnapshot(
+        node: AccessibilityNodeInfo?,
+        insideWebView: Boolean,
+        headerBottomPx: Int,
+        bottomCutoffPx: Int,
+        onEditableFound: () -> Unit,
+        onWebViewFound: () -> Unit,
+        onDetailActionFound: () -> Unit,
+        headerOut: MutableList<Pair<String, Rect>>,
+        bodyOut: MutableList<ScreenMessageItem>
+    ) {
+        if (node == null || !node.isVisibleToUser) return
+        val cls = node.className?.toString().orEmpty()
+        val viewId = node.viewIdResourceName.orEmpty().lowercase()
+
+        val nowInsideWebView = insideWebView ||
+            cls.contains("WebView", ignoreCase = true) ||
+            viewId.contains("webview") ||
+            viewId.contains("body_fragment")
+
+        if (nowInsideWebView && !insideWebView) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.width() > dp(120) && r.height() > dp(60)) {
+                onWebViewFound()
+            }
+        }
+
+        if ((node.isEditable || cls.contains("EditText", ignoreCase = true)) && !isSearchField(node)) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.width() > dp(44) && r.height() > dp(16)) {
+                onEditableFound()
+            }
+            // Pokud jde o pole příjemce v hlavičce (Komu), vytáhneme případnou e-mailovou adresu pro detekci domény
+            if (isRecipientAddressField(node)) {
+                val addrTxt = extractNodeCleanText(node)
+                if (addrTxt.contains('@')) {
+                    headerOut.add(addrTxt to r)
+                }
+            }
+            return
+        }
+
+        val labelAndDesc = (node.text?.toString() ?: node.contentDescription?.toString()).orEmpty().trim().lowercase()
+        if (labelAndDesc == "odpovědět" || labelAndDesc == "odpovědět všem" ||
+            labelAndDesc == "přeposlat" || labelAndDesc == "reply" || labelAndDesc == "forward"
+        ) {
+            onDetailActionFound()
+        }
+
+        val countBefore = bodyOut.size
+        val childCount = node.childCount
+        for (i in 0 until childCount) {
+            walkTreeForEmailSnapshot(
+                node = node.getChild(i),
+                insideWebView = nowInsideWebView,
+                headerBottomPx = headerBottomPx,
+                bottomCutoffPx = bottomCutoffPx,
+                onEditableFound = onEditableFound,
+                onWebViewFound = onWebViewFound,
+                onDetailActionFound = onDetailActionFound,
+                headerOut = headerOut,
+                bodyOut = bodyOut
+            )
+        }
+
+        if (cls.contains("Button", ignoreCase = true) || cls.contains("ImageButton", ignoreCase = true)) {
+            return
+        }
+
+        val txt = extractNodeCleanText(node)
+        if (txt.isEmpty() || looksLikeTimestampOrStatus(txt) || looksLikeEmailUiChrome(txt)) {
+            return
+        }
+
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.width() < dp(24)) return
+
+        if (nowInsideWebView) {
+            if (rect.bottom <= bottomCutoffPx) {
+                val addedByChildren = bodyOut.size - countBefore
+                if (addedByChildren == 0) {
+                    bodyOut.add(ScreenMessageItem(txt, rect, isIncoming = true))
+                } else {
+                    val childLengthSum = bodyOut.subList(countBefore, bodyOut.size).sumOf { it.text.length }
+                    if (txt.length > childLengthSum + 6) {
+                        while (bodyOut.size > countBefore) {
+                            bodyOut.removeAt(bodyOut.lastIndex)
+                        }
+                        bodyOut.add(ScreenMessageItem(txt, rect, isIncoming = true))
+                    }
+                }
+            }
+        } else if (rect.top in dp(24)..headerBottomPx) {
+            headerOut.add(txt to rect)
+        } else if (rect.top > headerBottomPx && rect.bottom <= bottomCutoffPx && txt.length >= 12) {
+            bodyOut.add(ScreenMessageItem(txt, rect, isIncoming = true))
+        }
+    }
+
+    private fun walkTreeForChatSnapshot(
         node: AccessibilityNodeInfo?,
         screenW: Int,
         headerBottomPx: Int,
@@ -403,7 +582,7 @@ class ChatTranslatorService : AccessibilityService() {
         if (node == null || !node.isVisibleToUser) return
         val cls = node.className?.toString().orEmpty()
 
-        if (node.isEditable || cls.contains("EditText", ignoreCase = true)) {
+        if ((node.isEditable || cls.contains("EditText", ignoreCase = true)) && !isSearchField(node)) {
             val r = Rect()
             node.getBoundsInScreen(r)
             if (r.width() > dp(44) && r.height() > dp(16) && r.top > headerBottomPx) {
@@ -431,7 +610,7 @@ class ChatTranslatorService : AccessibilityService() {
 
         val count = node.childCount
         for (i in 0 until count) {
-            walkTreeForSnapshot(
+            walkTreeForChatSnapshot(
                 node = node.getChild(i),
                 screenW = screenW,
                 headerBottomPx = headerBottomPx,
@@ -443,16 +622,42 @@ class ChatTranslatorService : AccessibilityService() {
         }
     }
 
+    private fun isSearchField(node: AccessibilityNodeInfo): Boolean {
+        val id = node.viewIdResourceName.orEmpty().lowercase()
+        if (id.contains("search")) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val hint = node.hintText?.toString().orEmpty().lowercase()
+            if (hint.contains("hledat") || hint.contains("vyhled") || hint.contains("search")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isRecipientAddressField(node: AccessibilityNodeInfo): Boolean {
+        val id = node.viewIdResourceName.orEmpty().lowercase()
+        if (id.contains("recipient") || id.contains("to_edit") || id.contains("cc_edit") || id.contains("bcc_edit")) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val hint = node.hintText?.toString().orEmpty().trim().lowercase()
+            if (hint == "komu" || hint == "kopie" || hint == "skrytá kopie" || hint == "to" || hint == "cc" || hint == "bcc") {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun isIncomingLeftAligned(rect: Rect, screenW: Int): Boolean {
         val leftMargin = rect.left
         val rightMargin = (screenW - rect.right).coerceAtLeast(0)
-        // Příchozí bubliny ve WhatsAppu i SMS začínají u levého okraje (nebo za malým avatarem)
         return leftMargin < (screenW * 0.28f).toInt() && leftMargin <= rightMargin + dp(22)
     }
 
     private fun captureClickedBubbleIfValid(node: AccessibilityNodeInfo?, pkg: String) {
         if (node == null) return
         if (pkg == packageName || isIgnoredOverlayOrImePackage(pkg)) return
+        if (KnownChatApps.isEmailPackage(pkg)) return
         if (node.isEditable || node.className?.toString()?.contains("EditText", ignoreCase = true) == true) {
             return
         }
@@ -665,7 +870,8 @@ class ChatTranslatorService : AccessibilityService() {
     }
 
     private fun onDismissBarForCurrentChat() {
-        val snap = captureChatSnapshot(currentForegroundPkg)
+        val isEmailApp = KnownChatApps.isEmailPackage(currentForegroundPkg)
+        val snap = captureScreenSnapshot(currentForegroundPkg, isEmailApp)
         dismissedConversationKey = snap.conversationKey
         removeResultPopup()
 
@@ -779,16 +985,28 @@ class ChatTranslatorService : AccessibilityService() {
             return
         }
 
-        val editNode = findMessageComposeNode()
+        val isEmailApp = KnownChatApps.isEmailPackage(currentForegroundPkg)
+        val editNode = findMessageComposeNode(isEmailApp)
         if (editNode == null) {
-            Toast.makeText(this, "Klepni nejprve do řádku pro psaní zprávy.", Toast.LENGTH_SHORT).show()
+            val msg = if (isEmailApp) {
+                "Klepni nejprve do těla e-mailu nebo předmětu (případně dej Odpovědět)."
+            } else {
+                "Klepni nejprve do řádku pro psaní zprávy."
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             return
         }
 
-        val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && editNode.isShowingHintText
-        val sourceText = if (isHint) "" else editNode.text?.toString()?.trim().orEmpty()
-        if (sourceText.isEmpty()) {
-            Toast.makeText(this, "Napiš nejprve zprávu česky do řádku chatu.", Toast.LENGTH_SHORT).show()
+        val fullFieldText = extractEditableDraftText(editNode)
+        val (userPart, quotedSuffix) = splitEmailDraftAndQuote(fullFieldText, isEmailApp)
+
+        if (userPart.isBlank()) {
+            val msg = if (isEmailApp) {
+                "Napiš nejprve český text do aktivního pole e-mailu."
+            } else {
+                "Napiš nejprve zprávu česky do řádku chatu."
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -796,21 +1014,31 @@ class ChatTranslatorService : AccessibilityService() {
         refreshBarLabels(settings)
 
         serviceScope.launch {
-            val outcome = GeminiTranslator.translateOutgoing(sourceText, settings)
+            val outcome = GeminiTranslator.translateOutgoing(
+                czechOrSourceText = userPart,
+                settings = settings,
+                isEmailContext = isEmailApp
+            )
             isBusyTranslating = false
             refreshBarLabels(PlatformBridge.loadSettings())
 
             when (outcome) {
                 is TranslationOutcome.Success -> {
-                    val freshNode = findMessageComposeNode() ?: editNode
-                    val replaced = replaceTextInNode(freshNode, outcome.translatedText)
+                    val finalReplacement = if (quotedSuffix.isNotEmpty()) {
+                        "${outcome.translatedText}$quotedSuffix"
+                    } else {
+                        outcome.translatedText
+                    }
+                    val freshNode = findMessageComposeNode(isEmailApp) ?: editNode
+                    val replaced = replaceTextInNode(freshNode, finalReplacement)
                     if (settings.autoCopyOutgoing || !replaced) {
                         PlatformBridge.copyToClipboard("Překlad PM", outcome.translatedText)
                     }
                     if (!replaced) {
                         showIncomingPopupCard(
-                            headerTitle = "${settings.activeLanguage.flag} Přeložená zpráva (zkopírováno)",
-                            bodyText = outcome.translatedText
+                            headerTitle = "${settings.activeLanguage.flag} Přeložený text (zkopírováno)",
+                            bodyText = outcome.translatedText,
+                            tallMode = isEmailApp
                         )
                     }
                 }
@@ -821,6 +1049,16 @@ class ChatTranslatorService : AccessibilityService() {
         }
     }
 
+    private fun splitEmailDraftAndQuote(fullText: String, isEmailApp: Boolean): Pair<String, String> {
+        if (!isEmailApp || fullText.isBlank()) {
+            return fullText.trim() to ""
+        }
+        val match = quoteSplitRegex.find(fullText) ?: return fullText.trim() to ""
+        val written = fullText.substring(0, match.range.first).trim()
+        val quoted = fullText.substring(match.range.first)
+        return written to quoted
+    }
+
     private fun onTranslateIncomingClicked() {
         if (isBusyTranslating) return
         val settings = PlatformBridge.loadSettings()
@@ -829,12 +1067,22 @@ class ChatTranslatorService : AccessibilityService() {
             return
         }
 
+        val isEmailApp = KnownChatApps.isEmailPackage(currentForegroundPkg)
         val now = SystemClock.elapsedRealtime()
-        val recentTapped = if (now - lastTappedAtMs <= 6500L) lastTappedMessageText else null
-        val extracted = recentTapped ?: extractRecentIncomingMessages()
+        val extracted = if (isEmailApp) {
+            extractFullEmailText()
+        } else {
+            val recentTapped = if (now - lastTappedAtMs <= 6500L) lastTappedMessageText else null
+            recentTapped ?: extractRecentIncomingMessages()
+        }
 
         if (extracted.isBlank()) {
-            Toast.makeText(this, "Na obrazovce jsem nenašla žádnou příchozí zprávu.", Toast.LENGTH_SHORT).show()
+            val msg = if (isEmailApp) {
+                "Na obrazovce jsem nenašla text otevřeného e-mailu."
+            } else {
+                "Na obrazovce jsem nenašla žádnou příchozí zprávu."
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -842,7 +1090,11 @@ class ChatTranslatorService : AccessibilityService() {
         refreshBarLabels(settings)
 
         serviceScope.launch {
-            val outcome = GeminiTranslator.translateIncomingToCzech(extracted, settings)
+            val outcome = GeminiTranslator.translateIncomingToCzech(
+                foreignText = extracted,
+                settings = settings,
+                isEmailContext = isEmailApp
+            )
             isBusyTranslating = false
             lastTappedMessageText = null
 
@@ -866,7 +1118,8 @@ class ChatTranslatorService : AccessibilityService() {
 
                     showIncomingPopupCard(
                         headerTitle = fromTitle,
-                        bodyText = outcome.translatedText
+                        bodyText = outcome.translatedText,
+                        tallMode = isEmailApp
                     )
                 }
                 is TranslationOutcome.Error -> {
@@ -902,43 +1155,99 @@ class ChatTranslatorService : AccessibilityService() {
         return roots
     }
 
-    private fun findMessageComposeNode(): AccessibilityNodeInfo? {
+    private fun findMessageComposeNode(isEmailApp: Boolean): AccessibilityNodeInfo? {
         val candidates = ArrayList<Pair<AccessibilityNodeInfo, Rect>>()
         for (root in getApplicationRoots()) {
-            collectEditableNodes(root, candidates)
+            collectEditableNodes(root, insideWebView = false, isEmailApp = isEmailApp, out = candidates)
         }
         if (candidates.isEmpty()) return null
 
-        val focused = candidates.firstOrNull { it.first.isFocused }
+        val nonRecipientCandidates = if (isEmailApp) {
+            candidates.filterNot { isRecipientAddressField(it.first) }.ifEmpty { candidates }
+        } else {
+            candidates
+        }
+
+        val focused = nonRecipientCandidates.firstOrNull { (node, _) ->
+            node.isFocused || hasFocusedDescendant(node)
+        }
         if (focused != null) return focused.first
 
-        val withUserText = candidates.filter { (node, _) ->
-            val hint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
-            !hint && !node.text.isNullOrBlank()
+        val withUserText = nonRecipientCandidates.filter { (node, _) ->
+            extractEditableDraftText(node).isNotBlank()
         }
         if (withUserText.isNotEmpty()) {
             return withUserText.maxByOrNull { it.second.bottom }?.first
         }
 
-        return candidates.maxByOrNull { it.second.bottom }?.first
+        return nonRecipientCandidates.maxByOrNull { it.second.bottom }?.first
+    }
+
+    private fun hasFocusedDescendant(node: AccessibilityNodeInfo?, depth: Int = 0): Boolean {
+        if (node == null || depth > 8) return false
+        if (node.isFocused) return true
+        val count = node.childCount
+        for (i in 0 until count) {
+            if (hasFocusedDescendant(node.getChild(i), depth + 1)) return true
+        }
+        return false
     }
 
     private fun collectEditableNodes(
         node: AccessibilityNodeInfo?,
+        insideWebView: Boolean,
+        isEmailApp: Boolean,
         out: MutableList<Pair<AccessibilityNodeInfo, Rect>>
     ) {
         if (node == null || !node.isVisibleToUser) return
         val cls = node.className?.toString().orEmpty()
-        if (node.isEditable || cls.contains("EditText", ignoreCase = true)) {
+        val nowWebView = insideWebView || cls.contains("WebView", ignoreCase = true)
+
+        val supportsEditAction = nowWebView && isEmailApp && node.isFocusable &&
+            node.actionList.any {
+                it.id == AccessibilityNodeInfo.ACTION_SET_TEXT || it.id == AccessibilityNodeInfo.ACTION_PASTE
+            }
+
+        if ((node.isEditable || cls.contains("EditText", ignoreCase = true) || supportsEditAction) && !isSearchField(node)) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (rect.width() > dp(40) && rect.height() > dp(16)) {
                 out.add(node to rect)
+                return
             }
         }
+
         val count = node.childCount
         for (i in 0 until count) {
-            collectEditableNodes(node.getChild(i), out)
+            collectEditableNodes(node.getChild(i), nowWebView, isEmailApp, out)
+        }
+    }
+
+    private fun extractEditableDraftText(node: AccessibilityNodeInfo): String {
+        val direct = extractNodeCleanText(node)
+        if (direct.isNotEmpty()) return direct
+
+        val lines = ArrayList<String>()
+        collectDescendantTextLines(node, lines, depth = 0)
+        return lines.joinToString("\n").trim()
+    }
+
+    private fun collectDescendantTextLines(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<String>,
+        depth: Int
+    ) {
+        if (node == null || depth > 10 || !node.isVisibleToUser) return
+        val before = out.size
+        val count = node.childCount
+        for (i in 0 until count) {
+            collectDescendantTextLines(node.getChild(i), out, depth + 1)
+        }
+        if (out.size == before) {
+            val txt = extractNodeCleanText(node)
+            if (txt.isNotEmpty()) {
+                out.add(txt)
+            }
         }
     }
 
@@ -954,7 +1263,7 @@ class ChatTranslatorService : AccessibilityService() {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
             cm.setPrimaryClip(ClipData.newPlainText("Překlad PM", newText))
             node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            val existingLen = node.text?.length ?: 0
+            val existingLen = extractEditableDraftText(node).length
             if (existingLen > 0) {
                 val selArgs = Bundle().apply {
                     putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
@@ -973,6 +1282,50 @@ class ChatTranslatorService : AccessibilityService() {
         val bounds: Rect,
         val isIncoming: Boolean
     )
+
+    private fun extractFullEmailText(): String {
+        val snap = captureScreenSnapshot(currentForegroundPkg, isEmailApp = true)
+        val subjectCandidate = snap.headerTexts.firstOrNull { hdr ->
+            !hdr.contains('@') && hdr.length >= 4 && !looksLikeEmailUiChrome(hdr)
+        }
+
+        val allBodyItems = ArrayList<ScreenMessageItem>()
+        val headerBottomPx = dp(220)
+        val bottomCutoffPx = resources.displayMetrics.heightPixels - dp(44)
+        for (root in getApplicationRoots()) {
+            walkTreeForEmailSnapshot(
+                node = root,
+                insideWebView = false,
+                headerBottomPx = headerBottomPx,
+                bottomCutoffPx = bottomCutoffPx,
+                onEditableFound = {},
+                onWebViewFound = {},
+                onDetailActionFound = {},
+                headerOut = ArrayList(),
+                bodyOut = allBodyItems
+            )
+        }
+
+        val orderedParagraphs = allBodyItems
+            .sortedWith(compareBy<ScreenMessageItem> { it.bounds.top }.thenBy { it.bounds.left })
+            .map { it.text.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        val sb = StringBuilder()
+        if (!subjectCandidate.isNullOrBlank() &&
+            orderedParagraphs.none { it.equals(subjectCandidate, ignoreCase = true) }
+        ) {
+            sb.append("Předmět: ").append(subjectCandidate).append("\n\n")
+        }
+
+        for (para in orderedParagraphs) {
+            if (sb.length + para.length > 3600) break
+            sb.append(para).append("\n")
+        }
+
+        return sb.toString().trim()
+    }
 
     private fun extractRecentIncomingMessages(): String {
         val rawItems = ArrayList<ScreenMessageItem>()
@@ -1043,7 +1396,28 @@ class ChatTranslatorService : AccessibilityService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) {
             return ""
         }
-        return node.text?.toString()?.trim().orEmpty()
+        val raw = node.text?.toString()?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val hint = node.hintText?.toString()?.trim().orEmpty()
+            if (hint.isNotEmpty() && raw.equals(hint, ignoreCase = true)) {
+                return ""
+            }
+        }
+        return raw
+    }
+
+    private fun looksLikeEmailUiChrome(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        val chromeLabels = setOf(
+            "doručená pošta", "odeslaná pošta", "koncepty", "koš", "nevyžádaná pošta",
+            "inbox", "sent", "drafts", "trash", "spam",
+            "odpovědět", "odpovědět všem", "přeposlat", "smazat", "archivovat",
+            "reply", "reply all", "forward", "delete",
+            "komu", "kopie", "skrytá kopie", "předmět", "podrobnosti", "skrýt podrobnosti",
+            "zobrazit obrázky", "vždy zobrazovat obrázky"
+        )
+        return lower in chromeLabels
     }
 
     private fun looksLikeTimestampOrStatus(text: String): Boolean {
@@ -1061,7 +1435,11 @@ class ChatTranslatorService : AccessibilityService() {
         return lower in ignoredLabels
     }
 
-    private fun showIncomingPopupCard(headerTitle: String, bodyText: String) {
+    private fun showIncomingPopupCard(
+        headerTitle: String,
+        bodyText: String,
+        tallMode: Boolean = false
+    ) {
         removeResultPopup()
         if (!Settings.canDrawOverlays(this)) return
         val wm = windowManager ?: return
@@ -1168,13 +1546,14 @@ class ChatTranslatorService : AccessibilityService() {
         actionsRow.addView(View(this), LinearLayout.LayoutParams(dp(8), dp(1)))
         actionsRow.addView(closeBtn)
 
-        val maxScrollH = (resources.displayMetrics.heightPixels * 0.34f).toInt()
+        val heightRatio = if (tallMode) 0.56f else 0.35f
+        val maxScrollH = (resources.displayMetrics.heightPixels * heightRatio).toInt()
         card.addView(headerRow)
         card.addView(scrollView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply {
-            if (bodyText.length > 320) {
+            if (bodyText.length > 260) {
                 height = maxScrollH
             }
         })
@@ -1197,7 +1576,7 @@ class ChatTranslatorService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(76)
+            y = dp(68)
         }
 
         try {
@@ -1231,34 +1610,37 @@ private object OfflineForeignDetector {
         "urcite", "určitě", "bohuzel", "bohužel", "nevadi", "nevadí", "poradku",
         "pořádku", "nashledanou", "chvili", "chvíli", "dobrou", "hezky", "hezký",
         "vecer", "večer", "rano", "ráno", "tady", "kdyz", "když", "nebo", "protoze",
-        "protože", "takze", "takže", "dobře", "dobre", "super", "zatim", "zatím"
+        "protože", "takze", "takže", "dobře", "dobre", "super", "zatim", "zatím",
+        "vážený", "vazeny", "pozdravem", "faktura", "objednávka", "objednavka"
     )
 
     private val neutralShortTokens = setOf(
         "ok", "okay", "ano", "ne", "jo", "jj", "nn", "aha", "hm", "hmm", "dik",
-        "taxi", "sms", "mms", "rcs", "pin", "kod", "kód"
+        "taxi", "sms", "mms", "rcs", "pin", "kod", "kód", "re", "fw", "fwd"
     )
 
     fun detectForeignLanguage(
         context: Context,
+        isEmailApp: Boolean,
         headerTexts: List<String>,
         incomingMessages: List<String>
     ): String? {
-        // 1. Kontrola mezinárodní předvolby v hlavičce chatu (+49, +44, +48, +380 apod., kromě +420 a +421)
+        if (isEmailApp) {
+            return detectForEmail(context, headerTexts, incomingMessages)
+        }
+
         for (header in headerTexts) {
             val prefixLang = PhonePrefixDetector.detectForeignLangFromText(header)
             if (prefixLang != null) {
                 return prefixLang
             }
             if (header.contains("+420") || header.contains("+421")) {
-                // České/slovenské číslo v hlavičce -> pokračujeme jen pokud by zprávy samotné byly cizojazyčné
                 break
             }
         }
 
         if (incomingMessages.isEmpty()) return null
 
-        // 2. Kontrola posledních příchozích zpráv (od nejnovější)
         for (msg in incomingMessages.asReversed()) {
             val scriptLang = detectNonLatinScript(msg)
             if (scriptLang != null) return scriptLang
@@ -1270,6 +1652,50 @@ private object OfflineForeignDetector {
             val classified = classifyLatinMessageOffline(context, msg)
             if (classified != null) {
                 return classified
+            }
+        }
+
+        return null
+    }
+
+    private fun detectForEmail(
+        context: Context,
+        headerTexts: List<String>,
+        bodyParagraphs: List<String>
+    ): String? {
+        // 1. Pokud je na obrazovce tělo e-mailu, rozhoduje skutečný jazyk obsahu (např. anglický mail z .com domény)
+        if (bodyParagraphs.isNotEmpty()) {
+            val sample = bodyParagraphs.joinToString(" ").take(700)
+            val scriptLang = detectNonLatinScript(sample)
+            if (scriptLang != null) return scriptLang
+
+            if (looksCzechOrNeutral(sample)) {
+                return null
+            }
+
+            val classifiedSample = classifyLatinMessageOffline(context, sample)
+            if (classifiedSample != null) {
+                return classifiedSample
+            }
+
+            for (para in bodyParagraphs) {
+                if (para.length >= 18 && !looksCzechOrNeutral(para)) {
+                    val lang = classifyLatinMessageOffline(context, para)
+                    if (lang != null) return lang
+                }
+            }
+            return null
+        }
+
+        // 2. Při psaní prázdného nového e-mailu zkusíme poznat jazyk podle zahraniční domény příjemce (.de, .pl, .uk, .fr...)
+        for (hdr in headerTexts) {
+            val domainLang = EmailDomainDetector.detectForeignLangFromEmailAddress(hdr)
+            if (domainLang != null) return domainLang
+
+            val subjectCandidate = hdr.trim()
+            if (!subjectCandidate.contains('@') && subjectCandidate.length >= 14 && !looksCzechOrNeutral(subjectCandidate)) {
+                val subjLang = classifyLatinMessageOffline(context, subjectCandidate)
+                if (subjLang != null) return subjLang
             }
         }
 
@@ -1327,7 +1753,6 @@ private object OfflineForeignDetector {
         if (words.any { it in commonCzechWords }) return true
 
         val totalLetters = words.sumOf { it.length }
-        // Velmi krátké jednoslovné výkřiky v latince nepovažujeme automaticky za cizince
         if (words.size == 1 && totalLetters < 9) return true
         if (totalLetters < 7) return true
 

@@ -23,7 +23,8 @@ object GeminiTranslator {
 
     suspend fun translateOutgoing(
         czechOrSourceText: String,
-        settings: AppSettings
+        settings: AppSettings,
+        isEmailContext: Boolean = false
     ): TranslationOutcome {
         val clean = czechOrSourceText.trim()
         if (clean.isEmpty()) {
@@ -31,45 +32,71 @@ object GeminiTranslator {
         }
         val lang = settings.activeLanguage
         val tone = settings.activeTone
-        val systemInstruction = buildString {
-            append("Jsi bleskový překladač zpráv pro mobilní konverzace (WhatsApp, SMS). ")
-            append("Uživatel píše česky na klávesnici 4x3 (T9), takže vstup může obsahovat hovorové obraty, ")
-            append("zkratky, chybějící diakritiku nebo drobný překlep. ")
-            append("Pochop přesný smysl věty a přelož ji do cílového jazyka: ")
-            append("${lang.englishName} (${lang.czechName}, kód ${lang.code}). ")
-            append(tone.promptHint).append(" ")
-            append("Zachovej emotikony a přirozené členění věty. ")
-            append("VRAŤ VÝHRADNĚ SAMOTNÝ PŘELOŽENÝ TEXT bez uvozovek, bez vysvětlivek a bez komentářů.")
+        val systemInstruction = if (isEmailContext) {
+            buildString {
+                append("Jsi profesionální překladač e-mailů (předmět nebo tělo e-mailu). ")
+                append("Uživatel píše česky na mobilní klávesnici 4x3 (T9), takže vstup může postrádat diakritiku nebo obsahovat drobný překlep. ")
+                append("Pochop přesný smysl textu a přelož ho kultivovaně do cílového jazyka: ")
+                append("${lang.englishName} (${lang.czechName}, kód ${lang.code}). ")
+                append("Zachovej členění na odstavce, oslovení, důležité údaje (časy, data, adresy, ceny) i závěrečný pozdrav nebo podpis. ")
+                append("Pokud je vstup krátký řádek bez tečky (předmět e-mailu), přelož ho jako přirozený a výstižný předmět e-mailu. ")
+                append("VRAŤ VÝHRADNĚ SAMOTNÝ PŘELOŽENÝ TEXT bez uvozovek, bez vysvětlivek a bez komentářů.")
+            }
+        } else {
+            buildString {
+                append("Jsi bleskový překladač zpráv pro mobilní konverzace (WhatsApp, SMS). ")
+                append("Uživatel píše česky na klávesnici 4x3 (T9), takže vstup může obsahovat hovorové obraty, ")
+                append("zkratky, chybějící diakritiku nebo drobný překlep. ")
+                append("Pochop přesný smysl věty a přelož ji do cílového jazyka: ")
+                append("${lang.englishName} (${lang.czechName}, kód ${lang.code}). ")
+                append(tone.promptHint).append(" ")
+                append("Zachovej emotikony a přirozené členění věty. ")
+                append("VRAŤ VÝHRADNĚ SAMOTNÝ PŘELOŽENÝ TEXT bez uvozovek, bez vysvětlivek a bez komentářů.")
+            }
         }
         return executeTranslation(
             userText = clean,
             systemPrompt = systemInstruction,
             settings = settings,
-            parseDetectedLangTag = false
+            parseDetectedLangTag = false,
+            timeoutMs = if (isEmailContext) 24000 else 18000
         )
     }
 
     suspend fun translateIncomingToCzech(
         foreignText: String,
-        settings: AppSettings
+        settings: AppSettings,
+        isEmailContext: Boolean = false
     ): TranslationOutcome {
         val clean = foreignText.trim()
         if (clean.isEmpty()) {
-            return TranslationOutcome.Error("Na obrazovce se nenašel žádný text zprávy k překladu.")
+            return TranslationOutcome.Error("Na obrazovce se nenašel žádný text k překladu.")
         }
-        val systemInstruction = buildString {
-            append("Jsi překladač příchozích chatových zpráv (WhatsApp, SMS). ")
-            append("Automaticky rozpoznej jazyk příchozí zprávy a přelož ji přirozeně a srozumitelně do češtiny. ")
-            append("Na úplně první řádek odpovědi napiš značku [LANG:xx], kde xx je dvoupísmenný ISO 639-1 kód rozpoznaného cizího jazyka (např. [LANG:en], [LANG:de], [LANG:pl], [LANG:uk], [LANG:fr]). ")
-            append("Hned na další řádek napiš čistý český překlad. ")
-            append("Pokud vstup obsahuje více zpráv pod sebou (např. s odrážkou •), přelož každou na samostatný řádek se stejnou odrážkou. ")
-            append("Kromě úvodní značky [LANG:xx] a samotného českého překladu nepiš žádné uvozovky ani vysvětlivky.")
+        val systemInstruction = if (isEmailContext) {
+            buildString {
+                append("Jsi překladač příchozích e-mailů. ")
+                append("Automaticky rozpoznej cizí jazyk e-mailu a přelož předmět i obsah e-mailu přirozeně, přehledně a věcně do češtiny. ")
+                append("Na úplně první řádek odpovědi napiš značku [LANG:xx], kde xx je dvoupísmenný ISO 639-1 kód rozpoznaného cizího jazyka (např. [LANG:en], [LANG:de], [LANG:pl], [LANG:fr]). ")
+                append("Od dalšího řádku vypiš čistý český překlad se zachováním přehledných odstavců a přesných údajů (časy, adresy, čísla rezervací, částky). ")
+                append("Vynech zbytečné reklamní patičky nebo právní doložky na samém konci, pokud nenesou důležitou informaci. ")
+                append("Kromě úvodní značky [LANG:xx] a samotného českého překladu nepiš žádné komentáře.")
+            }
+        } else {
+            buildString {
+                append("Jsi překladač příchozích chatových zpráv (WhatsApp, SMS). ")
+                append("Automaticky rozpoznej jazyk příchozí zprávy a přelož ji přirozeně a srozumitelně do češtiny. ")
+                append("Na úplně první řádek odpovědi napiš značku [LANG:xx], kde xx je dvoupísmenný ISO 639-1 kód rozpoznaného cizího jazyka (např. [LANG:en], [LANG:de], [LANG:pl], [LANG:uk], [LANG:fr]). ")
+                append("Hned na další řádek napiš čistý český překlad. ")
+                append("Pokud vstup obsahuje více zpráv pod sebou (např. s odrážkou •), přelož každou na samostatný řádek se stejnou odrážkou. ")
+                append("Kromě úvodní značky [LANG:xx] a samotného českého překladu nepiš žádné uvozovky ani vysvětlivky.")
+            }
         }
         return executeTranslation(
             userText = clean,
             systemPrompt = systemInstruction,
             settings = settings,
-            parseDetectedLangTag = true
+            parseDetectedLangTag = true,
+            timeoutMs = if (isEmailContext) 24000 else 18000
         )
     }
 
@@ -89,7 +116,7 @@ object GeminiTranslator {
                 val lang = settings.activeLanguage
                 val tone = settings.activeTone
                 val systemInstruction = buildString {
-                    append("Jsi chytrý obousměrný překladač konverzací. ")
+                    append("Jsi chytrý obousměrný překladač konverzací a e-mailů. ")
                     append("Pokud je vstupní text napsaný v češtině (i bez háčků a čárek), přelož ho do jazyka ${lang.englishName} (${lang.czechName}). ")
                     append("Pokud je vstupní text v jiném jazyce než v češtině, přelož ho do přirozené češtiny. ")
                     append(tone.promptHint).append(" ")
@@ -99,7 +126,8 @@ object GeminiTranslator {
                     userText = clean,
                     systemPrompt = systemInstruction,
                     settings = settings,
-                    parseDetectedLangTag = false
+                    parseDetectedLangTag = false,
+                    timeoutMs = 20000
                 )
             }
         }
@@ -190,7 +218,8 @@ object GeminiTranslator {
         userText: String,
         systemPrompt: String,
         settings: AppSettings,
-        parseDetectedLangTag: Boolean
+        parseDetectedLangTag: Boolean,
+        timeoutMs: Int
     ): TranslationOutcome {
         val cleanKey = settings.apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -204,7 +233,8 @@ object GeminiTranslator {
             apiKey = cleanKey,
             modelId = requestedModel,
             systemPrompt = systemPrompt,
-            userText = userText
+            userText = userText,
+            timeoutMs = timeoutMs
         )
 
         if (firstTry is SingleCallResult.ModelNotFound) {
@@ -219,7 +249,8 @@ object GeminiTranslator {
                     apiKey = cleanKey,
                     modelId = fallbackModel,
                     systemPrompt = systemPrompt,
-                    userText = userText
+                    userText = userText,
+                    timeoutMs = timeoutMs
                 )
                 return when (retry) {
                     is SingleCallResult.Ok -> buildSuccessOutcome(retry.text, fallbackModel, parseDetectedLangTag)
@@ -270,7 +301,8 @@ object GeminiTranslator {
         apiKey: String,
         modelId: String,
         systemPrompt: String,
-        userText: String
+        userText: String,
+        timeoutMs: Int
     ): SingleCallResult {
         val payload = buildString {
             append("{")
@@ -288,7 +320,7 @@ object GeminiTranslator {
             url = "$BASE_URL/models/$modelId:generateContent",
             jsonBody = payload,
             headers = mapOf("x-goog-api-key" to apiKey),
-            timeoutMs = 18000
+            timeoutMs = timeoutMs
         )
 
         if (response.errorMessage != null) {

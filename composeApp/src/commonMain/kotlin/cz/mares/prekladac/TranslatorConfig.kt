@@ -172,6 +172,67 @@ object PhonePrefixDetector {
     }
 }
 
+object EmailDomainDetector {
+    private val tldToLang: kotlin.collections.Map<String, String> = mapOf(
+        "de" to "de",
+        "at" to "de",
+        "ch" to "de",
+        "li" to "de",
+        "uk" to "en",
+        "ie" to "en",
+        "us" to "en",
+        "au" to "en",
+        "nz" to "en",
+        "ca" to "en",
+        "pl" to "pl",
+        "ua" to "uk",
+        "fr" to "fr",
+        "be" to "fr",
+        "lu" to "fr",
+        "it" to "it",
+        "es" to "es",
+        "mx" to "es",
+        "ar" to "es",
+        "nl" to "nl",
+        "hu" to "hu",
+        "ro" to "ro",
+        "hr" to "hr",
+        "si" to "sl",
+        "rs" to "sr",
+        "bg" to "bg",
+        "pt" to "pt",
+        "br" to "pt",
+        "se" to "sv",
+        "dk" to "da",
+        "no" to "no",
+        "fi" to "fi",
+        "gr" to "el",
+        "tr" to "tr",
+        "ru" to "ru",
+        "vn" to "vi",
+        "il" to "he",
+        "ae" to "ar",
+        "eg" to "ar",
+        "cn" to "zh",
+        "jp" to "ja",
+        "kr" to "ko"
+    )
+
+    private val emailRegex = Regex("""[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.([a-zA-Z]{2,10})""")
+
+    fun detectForeignLangFromEmailAddress(rawText: String): String? {
+        if (!rawText.contains('@')) return null
+        val matches = emailRegex.findAll(rawText)
+        for (m in matches) {
+            val tld = m.groupValues[1].lowercase()
+            if (tld == "cz" || tld == "sk") return null
+            val mapped = tldToLang[tld]
+            if (mapped != null) return mapped
+        }
+        return null
+    }
+}
+
 enum class BarTriggerMode(
     val id: String,
     val title: String,
@@ -180,17 +241,17 @@ enum class BarTriggerMode(
     SMART_FOREIGN(
         id = "smart_foreign",
         title = "Automaticky jen u cizinců + roletka",
-        subtitle = "V českých chatech neviditelná; vyskočí u cizí zprávy, cizí předvolby nebo z roletky"
+        subtitle = "V českých chatech a e-mailech neviditelná; vyskočí u cizího jazyka, předvolby nebo z roletky"
     ),
     TILE_ONLY(
         id = "tile_only",
         title = "Pouze ručně přes dlaždici v roletce",
-        subtitle = "Trvale skrytá; zapneš ji v horní roletce a po odchodu z chatu se sama vypne"
+        subtitle = "Trvale skrytá; zapneš ji v horní roletce a po odchodu z aplikace se sama vypne"
     ),
     ALWAYS_IN_CHATS(
         id = "always_in_chats",
-        title = "Vždy ve vybraných chatech",
-        subtitle = "Zobrazí se při každém otevření WhatsAppu nebo SMS"
+        title = "Vždy ve vybraných aplikacích",
+        subtitle = "Zobrazí se při každém otevření vybraného chatu nebo e-mailu"
     );
 
     companion object {
@@ -216,7 +277,7 @@ object DefaultGeminiModels {
         GeminiModelOption(
             id = "gemini-3.8-flash",
             title = "Gemini 3.8 Flash",
-            subtitle = "Plný rychlý Flash pro delší souvětí"
+            subtitle = "Plný rychlý Flash pro delší souvětí a e-maily"
         ),
         GeminiModelOption(
             id = "gemini-4-hydrogen",
@@ -249,6 +310,8 @@ object KnownChatApps {
         ChatAppOption("com.whatsapp.w4b", "WhatsApp Business", "Firemní účet WhatsApp", true),
         ChatAppOption("com.google.android.apps.messaging", "Zprávy Google (SMS/RCS)", "Výchozí SMS aplikace na S24 Ultra", true),
         ChatAppOption("com.samsung.android.messaging", "Zprávy Samsung (SMS)", "Klasické SMS zprávy Samsung", true),
+        ChatAppOption("com.samsung.android.email.provider", "Samsung Email", "Příchozí a odchozí e-maily Samsung", true),
+        ChatAppOption("com.google.android.gm", "Gmail", "E-mailové zprávy Google Gmail", false),
         ChatAppOption("com.facebook.orca", "Messenger", "Facebook Messenger konverzace", false),
         ChatAppOption("org.telegram.messenger", "Telegram", "Zprávy v aplikaci Telegram", false),
         ChatAppOption("com.viber.voip", "Viber", "Konverzace ve Viberu", false),
@@ -260,6 +323,15 @@ object KnownChatApps {
         .filter { it.defaultEnabled }
         .map { it.packageName }
         .toSet()
+
+    fun isEmailPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower == "com.samsung.android.email.provider" ||
+            lower == "com.google.android.gm" ||
+            lower == "com.microsoft.office.outlook" ||
+            lower.contains(".email") ||
+            lower.contains(".mail")
+    }
 }
 
 enum class ToneStyle(
