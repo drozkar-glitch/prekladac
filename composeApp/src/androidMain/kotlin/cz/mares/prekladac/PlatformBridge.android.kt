@@ -1,14 +1,18 @@
 package cz.mares.prekladac
 
 import android.app.Activity
+import android.app.StatusBarManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
@@ -19,6 +23,7 @@ import androidx.credentials.GetPasswordOption
 import androidx.credentials.PasswordCredential
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -28,16 +33,25 @@ internal object AndroidAppContext {
     @Volatile
     private var appContext: Context? = null
 
+    @Volatile
+    private var currentActivityRef: WeakReference<Activity>? = null
+
     fun init(context: Context) {
         appContext = context.applicationContext
+        val act = context.findActivity()
+        if (act != null) {
+            currentActivityRef = WeakReference(act)
+        }
     }
 
     fun get(): Context? = appContext
 
+    fun getActivity(): Activity? = currentActivityRef?.get()
+
     fun prefs(context: Context) = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 }
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
@@ -58,7 +72,6 @@ actual fun rememberCredentialBridge(): CredentialBridge {
                     val request = CreatePasswordRequest(id = username, password = secret)
                     manager.createCredential(activity, request)
                 } catch (_: Throwable) {
-                    // Zrušení okna uživatelem nebo nedostupnost správce tiše ignorujeme
                 }
             }
 
@@ -121,6 +134,11 @@ actual object PlatformBridge {
             enabledPackages = pkgSet,
             showInAllApps = p.getBoolean("show_all_apps", false),
             floatingBarEnabled = p.getBoolean("floating_enabled", true),
+            barTriggerModeId = p.getString("bar_trigger_mode", BarTriggerMode.SMART_FOREIGN.id)
+                .orEmpty()
+                .ifBlank { BarTriggerMode.SMART_FOREIGN.id },
+            manualSessionActive = p.getBoolean("manual_session_active", false),
+            autoSwitchReplyLang = p.getBoolean("auto_switch_reply", true),
             autoCopyOutgoing = p.getBoolean("auto_copy", false),
             toneStyleId = p.getString("tone_style", ToneStyle.NATURAL.id)
                 .orEmpty()
@@ -138,6 +156,9 @@ actual object PlatformBridge {
             .putString("enabled_pkgs", settings.enabledPackages.joinToString(","))
             .putBoolean("show_all_apps", settings.showInAllApps)
             .putBoolean("floating_enabled", settings.floatingBarEnabled)
+            .putString("bar_trigger_mode", settings.barTriggerModeId)
+            .putBoolean("manual_session_active", settings.manualSessionActive)
+            .putBoolean("auto_switch_reply", settings.autoSwitchReplyLang)
             .putBoolean("auto_copy", settings.autoCopyOutgoing)
             .putString("tone_style", settings.toneStyleId)
             .apply()
@@ -210,6 +231,51 @@ actual object PlatformBridge {
         }
     }
 
+    actual fun requestAddQuickTile() {
+        val act = AndroidAppContext.getActivity()
+        val ctx = act ?: AndroidAppContext.get() ?: return
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && act != null) {
+            try {
+                val sbm = act.getSystemService(StatusBarManager::class.java)
+                if (sbm != null) {
+                    sbm.requestAddTileService(
+                        ComponentName(act, TranslatorTileService::class.java),
+                        act.getString(R.string.tile_label),
+                        Icon.createWithResource(act, R.drawable.ic_qs_translate),
+                        act.mainExecutor
+                    ) { resultCode ->
+                        when (resultCode) {
+                            StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> {
+                                Toast.makeText(
+                                    act,
+                                    "Dlaždice Překladač PM byla přidána do horní roletky.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> {
+                                Toast.makeText(
+                                    act,
+                                    "Dlaždice Překladač PM už v horní roletce je.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            else -> Unit
+                        }
+                    }
+                    return
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        Toast.makeText(
+            ctx,
+            "Stáhni horní roletku dvakrát dolů, klepni na tužku (Upravit) a přetáhni dlaždici Překladač PM.",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     actual fun copyToClipboard(label: String, text: String) {
         val ctx = AndroidAppContext.get() ?: return
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
@@ -218,6 +284,10 @@ actual object PlatformBridge {
 
     actual fun notifyServiceSettingsChanged() {
         ChatTranslatorService.refreshFromSettings()
+        val ctx = AndroidAppContext.get()
+        if (ctx != null) {
+            TranslatorTileService.requestSyncTile(ctx)
+        }
     }
 
     actual suspend fun httpGet(

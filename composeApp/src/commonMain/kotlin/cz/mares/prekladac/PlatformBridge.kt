@@ -31,6 +31,7 @@ expect object PlatformBridge {
     fun openOverlaySettings()
     fun openAccessibilitySettings()
     fun openAppDetailsSettings()
+    fun requestAddQuickTile()
     fun copyToClipboard(label: String, text: String)
     fun notifyServiceSettingsChanged()
     suspend fun httpGet(

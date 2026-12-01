@@ -1,7 +1,6 @@
 package cz.mares.prekladac
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -23,10 +22,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -141,15 +140,17 @@ fun App() {
 
         LaunchedEffect(Unit) {
             while (true) {
-                delay(1200)
+                delay(1100)
                 permissions = PlatformBridge.getPermissionStatus()
                 val latestDisk = PlatformBridge.loadSettings()
                 if (latestDisk.targetLangCode != settings.targetLangCode ||
-                    latestDisk.modelId != settings.modelId
+                    latestDisk.modelId != settings.modelId ||
+                    latestDisk.manualSessionActive != settings.manualSessionActive
                 ) {
                     settings = settings.copy(
                         targetLangCode = latestDisk.targetLangCode,
-                        modelId = latestDisk.modelId
+                        modelId = latestDisk.modelId,
+                        manualSessionActive = latestDisk.manualSessionActive
                     )
                 }
             }
@@ -210,9 +211,7 @@ fun App() {
                         MainTab.HOME -> HomeTabContent(
                             settings = settings,
                             permissions = permissions,
-                            onSelectLanguage = { code ->
-                                persistSettings(settings.copy(targetLangCode = code))
-                            },
+                            onUpdateSettings = { persistSettings(it) },
                             onSwitchToApiTab = { currentTab = MainTab.API }
                         )
 
@@ -304,7 +303,7 @@ private fun TopHeroCard(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Doplněk pro klávesnici 4×3 • ${settings.activeLanguage.flag} ${settings.activeLanguage.czechName}",
+                        text = "Klávesnice 4×3 • Odpověď: ${settings.activeLanguage.flag} ${settings.activeLanguage.czechName}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -344,8 +343,11 @@ private fun TopHeroCard(
                         settings.apiKey.isBlank() -> "Nejprve v záložce Gemini API ulož svůj API klíč."
                         permissions.isAndroid && !permissions.overlayGranted -> "Povol zobrazení plovoucí lišty nad aplikacemi."
                         permissions.isAndroid && !permissions.accessibilityGranted -> "Zapni Službu přístupnosti pro čtení a přepis chatu."
-                        !settings.floatingBarEnabled -> "Plovoucí lišta je momentálně vypnutá přepínačem."
-                        else -> "Připraveno (${settings.modelId}) • Otevři WhatsApp nebo SMS."
+                        !settings.floatingBarEnabled -> "Plovoucí služba je momentálně vypnutá přepínačem."
+                        settings.manualSessionActive -> "Ručně zapnuto z roletky • lišta čeká na otevřený chat a po odchodu sama zhasne."
+                        settings.activeTriggerMode == BarTriggerMode.SMART_FOREIGN -> "Aktivní na pozadí • v českých SMS skrytá, vyskočí jen u cizinců nebo z roletky."
+                        settings.activeTriggerMode == BarTriggerMode.TILE_ONLY -> "Režim roletky • zapni dlaždici Překladač PM, když ji zrovna potřebuješ."
+                        else -> "Připraveno (${settings.modelId}) • zobrazuje se ve vybraných chatech."
                     }
                     Text(
                         text = statusMsg,
@@ -363,7 +365,7 @@ private fun TopHeroCard(
 private fun HomeTabContent(
     settings: AppSettings,
     permissions: PermissionStatus,
-    onSelectLanguage: (String) -> Unit,
+    onUpdateSettings: (AppSettings) -> Unit,
     onSwitchToApiTab: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -373,7 +375,110 @@ private fun HomeTabContent(
     var isTranslating by remember { mutableStateOf(false) }
     var outgoingDirection by remember { mutableStateOf(true) }
 
-    if (permissions.isAndroid) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Kdy se má lišta ukázat",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+
+            BarTriggerMode.entries.forEach { mode ->
+                val selected = settings.activeTriggerMode == mode
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            onUpdateSettings(settings.copy(barTriggerModeId = mode.id))
+                        }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 56.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = mode.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = mode.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (permissions.isAndroid) {
+                OutlinedButton(
+                    onClick = { PlatformBridge.requestAddQuickTile() },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Přidat dlaždici Překladač PM do horní roletky")
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Automaticky přepnout jazyk odpovědi",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Při cizí SMS sama nastaví vlaječku pro tvou odpověď (⬆️)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.autoSwitchReplyLang,
+                    onCheckedChange = { onUpdateSettings(settings.copy(autoSwitchReplyLang = it)) }
+                )
+            }
+        }
+    }
+
+    if (permissions.isAndroid && (!permissions.overlayGranted || !permissions.accessibilityGranted)) {
         Card(
             shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -391,11 +496,7 @@ private fun HomeTabContent(
 
                 PermissionRowItem(
                     title = "1. Plovoucí lišta nad aplikacemi",
-                    subtitle = if (permissions.overlayGranted) {
-                        "Povoleno • lišta se zobrazí nad WhatsAppem a SMS"
-                    } else {
-                        "Nutné pro zobrazení tlačítek nad 4×3 klávesnicí"
-                    },
+                    subtitle = if (permissions.overlayGranted) "Povoleno" else "Nutné pro zobrazení lišty nad 4×3 klávesnicí",
                     granted = permissions.overlayGranted,
                     buttonLabel = if (permissions.overlayGranted) "Upravit" else "Povolit",
                     onClick = { PlatformBridge.openOverlaySettings() }
@@ -405,11 +506,7 @@ private fun HomeTabContent(
 
                 PermissionRowItem(
                     title = "2. Služba přístupnosti (Překladač PM)",
-                    subtitle = if (permissions.accessibilityGranted) {
-                        "Aktivní • čte cizí zprávy a přepisuje tvůj český text"
-                    } else {
-                        "V seznamu Stažené aplikace zapni Překladač PM"
-                    },
+                    subtitle = if (permissions.accessibilityGranted) "Aktivní" else "V seznamu Stažené aplikace zapni Překladač PM",
                     granted = permissions.accessibilityGranted,
                     buttonLabel = if (permissions.accessibilityGranted) "Otevřít" else "Zapnout",
                     onClick = { PlatformBridge.openAccessibilitySettings() }
@@ -436,13 +533,13 @@ private fun HomeTabContent(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "Tip pro One UI 9 (Omezená nastavení)",
+                                    text = "Omezená nastavení v One UI 9",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
                             Text(
-                                text = "Pokud je přepínač v Přístupnosti zašedlý, klikni níže na Info o aplikaci, vpravo nahoře klepni na tři tečky (⋮) a zvol Povolit omezená nastavení.",
+                                text = "Pokud je přepínač zašedlý, otevři Info o aplikaci, vpravo nahoře klepni na tři tečky (⋮) a zvol Povolit omezená nastavení.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -481,7 +578,7 @@ private fun HomeTabContent(
                 settings.orderedFavoriteLanguages().forEach { lang ->
                     FilterChip(
                         selected = settings.targetLangCode == lang.code,
-                        onClick = { onSelectLanguage(lang.code) },
+                        onClick = { onUpdateSettings(settings.copy(targetLangCode = lang.code)) },
                         label = { Text("${lang.flag} ${lang.shortLabel} (${lang.czechName})") },
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     )
@@ -546,59 +643,55 @@ private fun HomeTabContent(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Button(
-                    onClick = {
-                        if (settings.apiKey.isBlank()) {
-                            onSwitchToApiTab()
-                            return@Button
-                        }
-                        isTranslating = true
-                        scope.launch {
-                            val res = if (outgoingDirection) {
-                                GeminiTranslator.translateOutgoing(sampleInput, settings)
-                            } else {
-                                GeminiTranslator.translateIncomingToCzech(sampleInput, settings)
-                            }
-                            isTranslating = false
-                            when (res) {
-                                is TranslationOutcome.Success -> {
-                                    sampleOutput = res.translatedText
-                                    usedModelLabel = res.usedModelId
-                                }
-                                is TranslationOutcome.Error -> {
-                                    sampleOutput = "Chyba: ${res.message}"
-                                    usedModelLabel = ""
-                                }
-                            }
-                        }
-                    },
-                    enabled = !isTranslating,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                ) {
-                    if (isTranslating) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Překládám...")
-                    } else {
-                        Text(
-                            if (settings.apiKey.isBlank()) {
-                                "Zadat Gemini API klíč"
-                            } else {
-                                "Přeložit zprávu"
-                            }
-                        )
+            Button(
+                onClick = {
+                    if (settings.apiKey.isBlank()) {
+                        onSwitchToApiTab()
+                        return@Button
                     }
+                    isTranslating = true
+                    scope.launch {
+                        val res = if (outgoingDirection) {
+                            GeminiTranslator.translateOutgoing(sampleInput, settings)
+                        } else {
+                            GeminiTranslator.translateIncomingToCzech(sampleInput, settings)
+                        }
+                        isTranslating = false
+                        when (res) {
+                            is TranslationOutcome.Success -> {
+                                sampleOutput = res.translatedText
+                                val detectedInfo = res.detectedLangCode?.let {
+                                    val dl = SupportedLanguages.resolve(it)
+                                    "${dl.flag} ${dl.czechName} • "
+                                }.orEmpty()
+                                usedModelLabel = "$detectedInfo${res.usedModelId}"
+                                if (!outgoingDirection && settings.autoSwitchReplyLang && !res.detectedLangCode.isNullOrBlank()) {
+                                    onUpdateSettings(settings.copy(targetLangCode = res.detectedLangCode))
+                                }
+                            }
+                            is TranslationOutcome.Error -> {
+                                sampleOutput = "Chyba: ${res.message}"
+                                usedModelLabel = ""
+                            }
+                        }
+                    }
+                },
+                enabled = !isTranslating,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+            ) {
+                if (isTranslating) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Překládám...")
+                } else {
+                    Text(if (settings.apiKey.isBlank()) "Zadat Gemini API klíč" else "Přeložit zprávu")
                 }
             }
 
@@ -618,18 +711,12 @@ private fun HomeTabContent(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = if (usedModelLabel.isNotEmpty()) {
-                                    "Výsledek ($usedModelLabel)"
-                                } else {
-                                    "Výsledek"
-                                },
+                                text = if (usedModelLabel.isNotEmpty()) "Výsledek ($usedModelLabel)" else "Výsledek",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             IconButton(
-                                onClick = {
-                                    PlatformBridge.copyToClipboard("Překlad", sampleOutput)
-                                },
+                                onClick = { PlatformBridge.copyToClipboard("Překlad", sampleOutput) },
                                 modifier = Modifier.size(40.dp)
                             ) {
                                 Icon(
@@ -647,38 +734,6 @@ private fun HomeTabContent(
                     }
                 }
             }
-        }
-    }
-
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                text = "Jak lišta funguje ve WhatsAppu a SMS",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = "• Vlaječka (např. 🇬🇧 EN): klepnutím přepneš cílový jazyk, podržením a tažením posuneš lištu kamkoliv nad svou 4×3 klávesnici.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "• Tlačítko ⬆️ (TAM): napíšeš zprávu česky na 4×3 klávesnici přímo do řádku chatu a klepneš na ⬆️. Text v řádku se ihned přepíše překladem.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "• Tlačítko ⬇️ (ZPĚT): přečte poslední příchozí zprávy z otevřené konverzace a zobrazí ti český překlad v čisté bublině nad chatem.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
@@ -1079,12 +1134,12 @@ private fun LanguagesAndAppsTabContent(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Oblíbené jazyky na plovoucí liště",
+                text = "Oblíbené jazyky pro ruční přepínání",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Vybrané vlaječky se střídají přímo na plovoucí liště při klepnutí na jazyk:",
+                text = "Vybrané vlaječky se střídají při klepnutí na jazyk na liště (automatická detekce umí přepnout i na jakýkoliv jiný světový jazyk):",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1162,7 +1217,7 @@ private fun LanguagesAndAppsTabContent(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Kde se má plovoucí lišta ukazovat",
+                text = "Sledované chatovací aplikace",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -1174,12 +1229,12 @@ private fun LanguagesAndAppsTabContent(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Zobrazovat úplně ve všech aplikacích",
+                        text = "Povolit úplně ve všech aplikacích",
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Když je vypnuto, lišta vyskočí jen u zaškrtnutých chatů níže",
+                        text = "Když je vypnuto, lišta hlídá pouze zaškrtnuté chaty níže",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

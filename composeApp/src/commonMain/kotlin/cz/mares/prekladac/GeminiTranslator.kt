@@ -3,7 +3,8 @@ package cz.mares.prekladac
 sealed class TranslationOutcome {
     data class Success(
         val translatedText: String,
-        val usedModelId: String
+        val usedModelId: String,
+        val detectedLangCode: String? = null
     ) : TranslationOutcome()
 
     data class Error(
@@ -18,6 +19,7 @@ data class DiscoveredModelsOutcome(
 
 object GeminiTranslator {
     private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    private val langHeaderRegex = Regex("""^\s*\[?\s*LANG\s*:\s*([a-zA-Z\-]{2,8})\s*]?\s*""", RegexOption.IGNORE_CASE)
 
     suspend fun translateOutgoing(
         czechOrSourceText: String,
@@ -34,7 +36,7 @@ object GeminiTranslator {
             append("Uživatel píše česky na klávesnici 4x3 (T9), takže vstup může obsahovat hovorové obraty, ")
             append("zkratky, chybějící diakritiku nebo drobný překlep. ")
             append("Pochop přesný smysl věty a přelož ji do cílového jazyka: ")
-            append("${lang.englishName} (${lang.czechName}). ")
+            append("${lang.englishName} (${lang.czechName}, kód ${lang.code}). ")
             append(tone.promptHint).append(" ")
             append("Zachovej emotikony a přirozené členění věty. ")
             append("VRAŤ VÝHRADNĚ SAMOTNÝ PŘELOŽENÝ TEXT bez uvozovek, bez vysvětlivek a bez komentářů.")
@@ -42,7 +44,8 @@ object GeminiTranslator {
         return executeTranslation(
             userText = clean,
             systemPrompt = systemInstruction,
-            settings = settings
+            settings = settings,
+            parseDetectedLangTag = false
         )
     }
 
@@ -56,14 +59,17 @@ object GeminiTranslator {
         }
         val systemInstruction = buildString {
             append("Jsi překladač příchozích chatových zpráv (WhatsApp, SMS). ")
-            append("Automaticky rozpoznej cizí jazyk a přelož text přirozeně a srozumitelně do češtiny. ")
-            append("Pokud vstup obsahuje více zpráv pod sebou (např. uvozených odrážkou •), přelož každou na samostatný řádek se stejnou odrážkou. ")
-            append("VRAŤ VÝHRADNĚ ČESKÝ PŘEKLAD bez jakýchkoliv úvodních frází a vysvětlivek.")
+            append("Automaticky rozpoznej jazyk příchozí zprávy a přelož ji přirozeně a srozumitelně do češtiny. ")
+            append("Na úplně první řádek odpovědi napiš značku [LANG:xx], kde xx je dvoupísmenný ISO 639-1 kód rozpoznaného cizího jazyka (např. [LANG:en], [LANG:de], [LANG:pl], [LANG:uk], [LANG:fr]). ")
+            append("Hned na další řádek napiš čistý český překlad. ")
+            append("Pokud vstup obsahuje více zpráv pod sebou (např. s odrážkou •), přelož každou na samostatný řádek se stejnou odrážkou. ")
+            append("Kromě úvodní značky [LANG:xx] a samotného českého překladu nepiš žádné uvozovky ani vysvětlivky.")
         }
         return executeTranslation(
             userText = clean,
             systemPrompt = systemInstruction,
-            settings = settings
+            settings = settings,
+            parseDetectedLangTag = true
         )
     }
 
@@ -92,7 +98,8 @@ object GeminiTranslator {
                 executeTranslation(
                     userText = clean,
                     systemPrompt = systemInstruction,
-                    settings = settings
+                    settings = settings,
+                    parseDetectedLangTag = false
                 )
             }
         }
@@ -167,10 +174,23 @@ object GeminiTranslator {
         }
     }
 
+    private fun extractDetectedTagAndText(raw: String): Pair<String?, String> {
+        val match = langHeaderRegex.find(raw) ?: return null to raw.trim()
+        val rawCode = match.groupValues[1].lowercase().substringBefore('-').trim()
+        val remainder = raw.substring(match.range.last + 1).trim()
+        val validCode = rawCode.takeIf { it.length in 2..3 && it != "cs" && it != "cz" && it != "und" }
+        return if (remainder.isNotEmpty()) {
+            validCode to remainder
+        } else {
+            validCode to raw.trim()
+        }
+    }
+
     private suspend fun executeTranslation(
         userText: String,
         systemPrompt: String,
-        settings: AppSettings
+        settings: AppSettings,
+        parseDetectedLangTag: Boolean
     ): TranslationOutcome {
         val cleanKey = settings.apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -202,20 +222,41 @@ object GeminiTranslator {
                     userText = userText
                 )
                 return when (retry) {
-                    is SingleCallResult.Ok -> TranslationOutcome.Success(retry.text, fallbackModel)
+                    is SingleCallResult.Ok -> buildSuccessOutcome(retry.text, fallbackModel, parseDetectedLangTag)
                     is SingleCallResult.ModelNotFound -> TranslationOutcome.Error("Model $fallbackModel nebyl nalezen.")
                     is SingleCallResult.Failure -> TranslationOutcome.Error(retry.reason)
                 }
             }
             return TranslationOutcome.Error(
-                "Model '$requestedModel' není na tvém API klíči dostupný. Otevři aplikaci a klikni na Načíst modely z API."
+                "Model '$requestedModel' není na tvém API klíči dostupný. Otevři aplikaci a klikni na Načíst z API."
             )
         }
 
         return when (firstTry) {
-            is SingleCallResult.Ok -> TranslationOutcome.Success(firstTry.text, requestedModel)
+            is SingleCallResult.Ok -> buildSuccessOutcome(firstTry.text, requestedModel, parseDetectedLangTag)
             is SingleCallResult.ModelNotFound -> TranslationOutcome.Error("Model nebyl nalezen.")
             is SingleCallResult.Failure -> TranslationOutcome.Error(firstTry.reason)
+        }
+    }
+
+    private fun buildSuccessOutcome(
+        rawText: String,
+        usedModelId: String,
+        parseDetectedLangTag: Boolean
+    ): TranslationOutcome.Success {
+        return if (parseDetectedLangTag) {
+            val (langCode, cleanTranslation) = extractDetectedTagAndText(rawText)
+            TranslationOutcome.Success(
+                translatedText = cleanTranslation,
+                usedModelId = usedModelId,
+                detectedLangCode = langCode
+            )
+        } else {
+            TranslationOutcome.Success(
+                translatedText = rawText.trim(),
+                usedModelId = usedModelId,
+                detectedLangCode = null
+            )
         }
     }
 
@@ -395,7 +436,7 @@ internal object MiniJson {
         }
 
         private fun parseObject(): JsonObj {
-            pos++ // '{'
+            pos++
             val map = LinkedHashMap<String, JsonVal>()
             skipWs()
             if (pos < s.length && s[pos] == '}') {
@@ -427,7 +468,7 @@ internal object MiniJson {
         }
 
         private fun parseArray(): JsonArr {
-            pos++ // '['
+            pos++
             val list = ArrayList<JsonVal>()
             skipWs()
             if (pos < s.length && s[pos] == ']') {

@@ -10,6 +10,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.icu.util.ULocale
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -26,6 +27,8 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.textclassifier.TextClassificationManager
+import android.view.textclassifier.TextLanguage
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -35,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 class ChatTranslatorService : AccessibilityService() {
@@ -50,7 +54,14 @@ class ChatTranslatorService : AccessibilityService() {
         fun refreshFromSettings() {
             val inst = activeInstance ?: return
             inst.mainHandler.post {
-                inst.updateBarFromSettings()
+                inst.scheduleConversationCheck(immediate = true)
+            }
+        }
+
+        fun onManualTileToggled(enabled: Boolean) {
+            val inst = activeInstance ?: return
+            inst.mainHandler.post {
+                inst.handleManualTileToggle(enabled)
             }
         }
     }
@@ -64,6 +75,7 @@ class ChatTranslatorService : AccessibilityService() {
     private var langChipView: TextView? = null
     private var btnOutView: TextView? = null
     private var btnInView: TextView? = null
+    private var btnCloseView: TextView? = null
 
     private var popupView: View? = null
 
@@ -72,6 +84,34 @@ class ChatTranslatorService : AccessibilityService() {
 
     private var lastTappedMessageText: String? = null
     private var lastTappedAtMs: Long = 0L
+
+    private var manualSessionVisitedChat: Boolean = false
+    private var dismissedConversationKey: String? = null
+    private var lastAutoSwitchedConversationKey: String? = null
+
+    private var lastSnapshotHash: Int = 0
+    private var cachedForeignLangCode: String? = null
+    private var cachedHasComposeField: Boolean = false
+    private var cachedConversationKey: String = ""
+
+    private val inspectRunnable = Runnable {
+        performSmartScreenEvaluation()
+    }
+
+    private val leaveChatCleanupRunnable = Runnable {
+        val settings = PlatformBridge.loadSettings()
+        if (!isMonitoredChatPackage(currentForegroundPkg, settings)) {
+            removeResultPopup()
+            dismissedConversationKey = null
+            if (settings.manualSessionActive && manualSessionVisitedChat) {
+                manualSessionVisitedChat = false
+                val updated = settings.copy(manualSessionActive = false)
+                PlatformBridge.saveSettings(updated)
+                TranslatorTileService.requestSyncTile(this)
+            }
+            applyBarVisibility(shouldShow = false, settings = PlatformBridge.loadSettings())
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -84,7 +124,7 @@ class ChatTranslatorService : AccessibilityService() {
         AndroidAppContext.init(this)
         isServiceRunning = true
         activeInstance = this
-        updateBarFromSettings()
+        scheduleConversationCheck(immediate = true)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -92,7 +132,7 @@ class ChatTranslatorService : AccessibilityService() {
         mainHandler.post {
             if (barView != null) {
                 removeBarOverlay()
-                updateBarFromSettings()
+                scheduleConversationCheck(immediate = true)
             }
         }
     }
@@ -107,13 +147,26 @@ class ChatTranslatorService : AccessibilityService() {
 
         val resolvedAppPkg = resolveActiveApplicationPackage(eventPkg)
         if (resolvedAppPkg.isNotEmpty() && !isIgnoredOverlayOrImePackage(resolvedAppPkg)) {
-            if (resolvedAppPkg != currentForegroundPkg) {
-                currentForegroundPkg = resolvedAppPkg
-                if (!shouldDisplayForPackage(currentForegroundPkg, PlatformBridge.loadSettings())) {
-                    removeResultPopup()
+            val pkgChanged = resolvedAppPkg != currentForegroundPkg
+            currentForegroundPkg = resolvedAppPkg
+
+            val settings = PlatformBridge.loadSettings()
+            if (isMonitoredChatPackage(currentForegroundPkg, settings)) {
+                mainHandler.removeCallbacks(leaveChatCleanupRunnable)
+                if (settings.manualSessionActive) {
+                    manualSessionVisitedChat = true
                 }
-                updateBarFromSettings()
+                scheduleConversationCheck(immediate = pkgChanged)
+            } else {
+                applyBarVisibility(shouldShow = false, settings = settings)
+                mainHandler.removeCallbacks(leaveChatCleanupRunnable)
+                mainHandler.postDelayed(leaveChatCleanupRunnable, 700L)
             }
+            return
+        }
+
+        if (isMonitoredChatPackage(currentForegroundPkg, PlatformBridge.loadSettings())) {
+            scheduleConversationCheck(immediate = false)
         }
     }
 
@@ -126,10 +179,275 @@ class ChatTranslatorService : AccessibilityService() {
         if (activeInstance === this) {
             activeInstance = null
         }
+        mainHandler.removeCallbacksAndMessages(null)
         removeResultPopup()
         removeBarOverlay()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun handleManualTileToggle(enabled: Boolean) {
+        dismissedConversationKey = null
+        val settings = PlatformBridge.loadSettings()
+        val detectedPkg = resolveActiveApplicationPackage(currentForegroundPkg)
+        if (detectedPkg.isNotEmpty() && !isIgnoredOverlayOrImePackage(detectedPkg)) {
+            currentForegroundPkg = detectedPkg
+        }
+        manualSessionVisitedChat = enabled && isMonitoredChatPackage(currentForegroundPkg, settings)
+        scheduleConversationCheck(immediate = true)
+    }
+
+    private fun scheduleConversationCheck(immediate: Boolean) {
+        mainHandler.removeCallbacks(inspectRunnable)
+        if (immediate) {
+            mainHandler.post(inspectRunnable)
+        } else {
+            mainHandler.postDelayed(inspectRunnable, 260L)
+        }
+    }
+
+    private data class ChatScreenSnapshot(
+        val pkg: String,
+        val hasComposeBox: Boolean,
+        val headerTexts: List<String>,
+        val incomingTexts: List<String>,
+        val conversationKey: String,
+        val snapshotHash: Int
+    )
+
+    private fun performSmartScreenEvaluation() {
+        if (!Settings.canDrawOverlays(this)) {
+            removeBarOverlay()
+            return
+        }
+
+        val settings = PlatformBridge.loadSettings()
+        if (!settings.floatingBarEnabled) {
+            applyBarVisibility(shouldShow = false, settings = settings)
+            return
+        }
+
+        if (currentForegroundPkg.isEmpty()) {
+            val detected = resolveActiveApplicationPackage("")
+            if (detected.isNotEmpty() && !isIgnoredOverlayOrImePackage(detected)) {
+                currentForegroundPkg = detected
+            }
+        }
+
+        if (!isMonitoredChatPackage(currentForegroundPkg, settings)) {
+            applyBarVisibility(shouldShow = false, settings = settings)
+            return
+        }
+
+        if (settings.manualSessionActive) {
+            manualSessionVisitedChat = true
+            applyBarVisibility(shouldShow = true, settings = settings)
+            return
+        }
+
+        val mode = settings.activeTriggerMode
+        if (mode == BarTriggerMode.TILE_ONLY) {
+            applyBarVisibility(shouldShow = false, settings = settings)
+            return
+        }
+
+        if (mode == BarTriggerMode.ALWAYS_IN_CHATS) {
+            val snap = captureChatSnapshot(currentForegroundPkg)
+            val dismissed = dismissedConversationKey != null && dismissedConversationKey == snap.conversationKey
+            applyBarVisibility(shouldShow = snap.hasComposeBox && !dismissed, settings = settings)
+            return
+        }
+
+        // Výchozí chytrý režim SMART_FOREIGN (pouze u cizinců)
+        val snapshot = captureChatSnapshot(currentForegroundPkg)
+        if (!snapshot.hasComposeBox) {
+            // V přehledu všech konverzací (bez řádku psaní) lištu nezobrazujeme
+            removeResultPopup()
+            applyBarVisibility(shouldShow = false, settings = settings)
+            return
+        }
+
+        if (dismissedConversationKey != null && dismissedConversationKey == snapshot.conversationKey) {
+            applyBarVisibility(shouldShow = false, settings = settings)
+            return
+        }
+
+        if (snapshot.snapshotHash == lastSnapshotHash && snapshot.conversationKey == cachedConversationKey) {
+            applyDetectedForeignResult(
+                detectedLang = cachedForeignLangCode,
+                conversationKey = snapshot.conversationKey,
+                settings = settings
+            )
+            return
+        }
+
+        serviceScope.launch {
+            val detectedLang = withContext(Dispatchers.Default) {
+                OfflineForeignDetector.detectForeignLanguage(
+                    context = this@ChatTranslatorService,
+                    headerTexts = snapshot.headerTexts,
+                    incomingMessages = snapshot.incomingTexts
+                )
+            }
+            lastSnapshotHash = snapshot.snapshotHash
+            cachedForeignLangCode = detectedLang
+            cachedHasComposeField = snapshot.hasComposeBox
+            cachedConversationKey = snapshot.conversationKey
+
+            val latestSettings = PlatformBridge.loadSettings()
+            if (isMonitoredChatPackage(currentForegroundPkg, latestSettings)) {
+                applyDetectedForeignResult(
+                    detectedLang = detectedLang,
+                    conversationKey = snapshot.conversationKey,
+                    settings = latestSettings
+                )
+            }
+        }
+    }
+
+    private fun applyDetectedForeignResult(
+        detectedLang: String?,
+        conversationKey: String,
+        settings: AppSettings
+    ) {
+        if (detectedLang == null) {
+            applyBarVisibility(shouldShow = false, settings = settings)
+            return
+        }
+
+        var effectiveSettings = settings
+        if (settings.autoSwitchReplyLang &&
+            lastAutoSwitchedConversationKey != conversationKey &&
+            !detectedLang.equals(settings.targetLangCode, ignoreCase = true)
+        ) {
+            lastAutoSwitchedConversationKey = conversationKey
+            effectiveSettings = settings.copy(targetLangCode = detectedLang)
+            PlatformBridge.saveSettings(effectiveSettings)
+        } else if (lastAutoSwitchedConversationKey != conversationKey) {
+            lastAutoSwitchedConversationKey = conversationKey
+        }
+
+        applyBarVisibility(shouldShow = true, settings = effectiveSettings)
+    }
+
+    private fun applyBarVisibility(shouldShow: Boolean, settings: AppSettings) {
+        if (shouldShow) {
+            ensureBarOverlayCreated()
+            refreshBarLabels(settings)
+            barView?.visibility = View.VISIBLE
+        } else {
+            barView?.visibility = View.GONE
+        }
+    }
+
+    private fun captureChatSnapshot(pkg: String): ChatScreenSnapshot {
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        val headerBottomPx = dp(142)
+        val bottomCutoffPx = screenH - dp(40)
+
+        var hasCompose = false
+        val headerItems = ArrayList<Pair<String, Rect>>()
+        val incomingItems = ArrayList<ScreenMessageItem>()
+
+        for (root in getApplicationRoots()) {
+            walkTreeForSnapshot(
+                node = root,
+                screenW = screenW,
+                headerBottomPx = headerBottomPx,
+                bottomCutoffPx = bottomCutoffPx,
+                onEditableFound = { hasCompose = true },
+                headerOut = headerItems,
+                incomingOut = incomingItems
+            )
+        }
+
+        val headers = headerItems
+            .sortedWith(compareBy<Pair<String, Rect>> { it.second.top }.thenBy { it.second.left })
+            .map { it.first }
+            .distinct()
+            .take(4)
+
+        val incoming = incomingItems
+            .sortedWith(compareBy<ScreenMessageItem> { it.bounds.top }.thenBy { it.bounds.left })
+            .map { it.text }
+            .distinct()
+            .takeLast(5)
+
+        val convTitle = headers.firstOrNull().orEmpty()
+        val convKey = "$pkg|$convTitle"
+        var hash = convKey.hashCode()
+        hash = 31 * hash + hasCompose.hashCode()
+        hash = 31 * hash + headers.hashCode()
+        hash = 31 * hash + incoming.hashCode()
+
+        return ChatScreenSnapshot(
+            pkg = pkg,
+            hasComposeBox = hasCompose,
+            headerTexts = headers,
+            incomingTexts = incoming,
+            conversationKey = convKey,
+            snapshotHash = hash
+        )
+    }
+
+    private fun walkTreeForSnapshot(
+        node: AccessibilityNodeInfo?,
+        screenW: Int,
+        headerBottomPx: Int,
+        bottomCutoffPx: Int,
+        onEditableFound: () -> Unit,
+        headerOut: MutableList<Pair<String, Rect>>,
+        incomingOut: MutableList<ScreenMessageItem>
+    ) {
+        if (node == null || !node.isVisibleToUser) return
+        val cls = node.className?.toString().orEmpty()
+
+        if (node.isEditable || cls.contains("EditText", ignoreCase = true)) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (r.width() > dp(44) && r.height() > dp(16) && r.top > headerBottomPx) {
+                onEditableFound()
+            }
+            return
+        }
+
+        if (!cls.contains("Button", ignoreCase = true) && !cls.contains("ImageButton", ignoreCase = true)) {
+            val txt = extractNodeCleanText(node)
+            if (txt.isNotEmpty()) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.top in dp(20)..headerBottomPx && rect.width() >= dp(24)) {
+                    if (!looksLikeTimestampOrStatus(txt)) {
+                        headerOut.add(txt to rect)
+                    }
+                } else if (rect.top > headerBottomPx && rect.bottom <= bottomCutoffPx && rect.width() >= dp(24)) {
+                    if (!looksLikeTimestampOrStatus(txt) && isIncomingLeftAligned(rect, screenW)) {
+                        incomingOut.add(ScreenMessageItem(txt, rect, isIncoming = true))
+                    }
+                }
+            }
+        }
+
+        val count = node.childCount
+        for (i in 0 until count) {
+            walkTreeForSnapshot(
+                node = node.getChild(i),
+                screenW = screenW,
+                headerBottomPx = headerBottomPx,
+                bottomCutoffPx = bottomCutoffPx,
+                onEditableFound = onEditableFound,
+                headerOut = headerOut,
+                incomingOut = incomingOut
+            )
+        }
+    }
+
+    private fun isIncomingLeftAligned(rect: Rect, screenW: Int): Boolean {
+        val leftMargin = rect.left
+        val rightMargin = (screenW - rect.right).coerceAtLeast(0)
+        // Příchozí bubliny ve WhatsAppu i SMS začínají u levého okraje (nebo za malým avatarem)
+        return leftMargin < (screenW * 0.28f).toInt() && leftMargin <= rightMargin + dp(22)
     }
 
     private fun captureClickedBubbleIfValid(node: AccessibilityNodeInfo?, pkg: String) {
@@ -177,33 +495,10 @@ class ChatTranslatorService : AccessibilityService() {
         return lower.contains("launcher") || lower == "com.sec.android.app.launcher"
     }
 
-    private fun shouldDisplayForPackage(pkg: String, settings: AppSettings): Boolean {
-        if (!settings.floatingBarEnabled) return false
+    private fun isMonitoredChatPackage(pkg: String, settings: AppSettings): Boolean {
         if (pkg.isEmpty() || pkg == packageName || isLauncherPackage(pkg)) return false
         if (settings.showInAllApps) return true
         return pkg in settings.enabledPackages
-    }
-
-    private fun updateBarFromSettings() {
-        if (!Settings.canDrawOverlays(this)) {
-            removeBarOverlay()
-            return
-        }
-        val settings = PlatformBridge.loadSettings()
-        if (currentForegroundPkg.isEmpty()) {
-            val detected = resolveActiveApplicationPackage("")
-            if (detected.isNotEmpty()) {
-                currentForegroundPkg = detected
-            }
-        }
-
-        if (shouldDisplayForPackage(currentForegroundPkg, settings)) {
-            ensureBarOverlayCreated()
-            refreshBarLabels(settings)
-            barView?.visibility = View.VISIBLE
-        } else {
-            barView?.visibility = View.GONE
-        }
     }
 
     private fun isDarkMode(): Boolean {
@@ -228,9 +523,10 @@ class ChatTranslatorService : AccessibilityService() {
         val strokeColor = if (dark) Color.parseColor("#5563D3FF") else Color.parseColor("#3300677F")
         val primaryPillColor = if (dark) Color.parseColor("#FF004D61") else Color.parseColor("#FFE0F6FF")
         val primaryTextColor = if (dark) Color.parseColor("#FFB8EAFF") else Color.parseColor("#FF003544")
-        val actionBgOut = if (dark) Color.parseColor("#FF00677F") else Color.parseColor("#FF00677F")
+        val actionBgOut = Color.parseColor("#FF00677F")
         val actionBgIn = if (dark) Color.parseColor("#FF26333A") else Color.parseColor("#FFEBF2F6")
         val actionTextIn = if (dark) Color.parseColor("#FFDEE3E6") else Color.parseColor("#FF171C1E")
+        val dismissTextCol = if (dark) Color.parseColor("#FFAAB8C0") else Color.parseColor("#FF5C6B73")
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -284,30 +580,42 @@ class ChatTranslatorService : AccessibilityService() {
             }
         }
 
-        val spacer1 = View(this)
-        val spacer2 = View(this)
+        val btnClose = TextView(this).apply {
+            text = "✕"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(dismissTextCol)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+        }
+
         container.addView(langChip, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ))
-        container.addView(spacer1, LinearLayout.LayoutParams(dp(5), dp(1)))
+        container.addView(View(this), LinearLayout.LayoutParams(dp(5), dp(1)))
         container.addView(btnOut, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ))
-        container.addView(spacer2, LinearLayout.LayoutParams(dp(5), dp(1)))
+        container.addView(View(this), LinearLayout.LayoutParams(dp(5), dp(1)))
         container.addView(btnIn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        container.addView(View(this), LinearLayout.LayoutParams(dp(2), dp(1)))
+        container.addView(btnClose, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ))
 
         val prefs = AndroidAppContext.prefs(this)
         val metrics = resources.displayMetrics
-        val defaultX = (metrics.widthPixels - dp(172)).coerceAtLeast(dp(8))
+        val defaultX = (metrics.widthPixels - dp(200)).coerceAtLeast(dp(8))
         val defaultY = (metrics.heightPixels * 0.44f).toInt()
 
         val savedX = prefs.getInt("floating_bar_x", defaultX)
-            .coerceIn(0, (metrics.widthPixels - dp(120)).coerceAtLeast(0))
+            .coerceIn(0, (metrics.widthPixels - dp(140)).coerceAtLeast(0))
         val savedY = prefs.getInt("floating_bar_y", defaultY)
             .coerceIn(dp(36), (metrics.heightPixels - dp(90)).coerceAtLeast(dp(36)))
 
@@ -340,6 +648,9 @@ class ChatTranslatorService : AccessibilityService() {
         attachDragOrClickListener(btnIn) {
             onTranslateIncomingClicked()
         }
+        attachDragOrClickListener(btnClose) {
+            onDismissBarForCurrentChat()
+        }
 
         try {
             wm.addView(container, params)
@@ -348,8 +659,24 @@ class ChatTranslatorService : AccessibilityService() {
             langChipView = langChip
             btnOutView = btnOut
             btnInView = btnIn
+            btnCloseView = btnClose
         } catch (_: Throwable) {
         }
+    }
+
+    private fun onDismissBarForCurrentChat() {
+        val snap = captureChatSnapshot(currentForegroundPkg)
+        dismissedConversationKey = snap.conversationKey
+        removeResultPopup()
+
+        val settings = PlatformBridge.loadSettings()
+        if (settings.manualSessionActive) {
+            manualSessionVisitedChat = false
+            val updated = settings.copy(manualSessionActive = false)
+            PlatformBridge.saveSettings(updated)
+            TranslatorTileService.requestSyncTile(this)
+        }
+        applyBarVisibility(shouldShow = false, settings = PlatformBridge.loadSettings())
     }
 
     private fun attachDragOrClickListener(targetView: View, onClickAction: () -> Unit) {
@@ -429,6 +756,7 @@ class ChatTranslatorService : AccessibilityService() {
         langChipView = null
         btnOutView = null
         btnInView = null
+        btnCloseView = null
     }
 
     private fun onCycleTargetLanguage() {
@@ -438,6 +766,7 @@ class ChatTranslatorService : AccessibilityService() {
         val updated = current.copy(targetLangCode = nextCode)
         PlatformBridge.saveSettings(updated)
         refreshBarLabels(updated)
+        TranslatorTileService.requestSyncTile(this)
         val lang = updated.activeLanguage
         Toast.makeText(this, "Cílový jazyk: ${lang.flag} ${lang.czechName}", Toast.LENGTH_SHORT).show()
     }
@@ -515,17 +844,33 @@ class ChatTranslatorService : AccessibilityService() {
         serviceScope.launch {
             val outcome = GeminiTranslator.translateIncomingToCzech(extracted, settings)
             isBusyTranslating = false
-            refreshBarLabels(PlatformBridge.loadSettings())
             lastTappedMessageText = null
 
             when (outcome) {
                 is TranslationOutcome.Success -> {
+                    var currentSettings = PlatformBridge.loadSettings()
+                    val detectedCode = outcome.detectedLangCode
+                    if (currentSettings.autoSwitchReplyLang && !detectedCode.isNullOrBlank()) {
+                        currentSettings = currentSettings.copy(targetLangCode = detectedCode)
+                        PlatformBridge.saveSettings(currentSettings)
+                        TranslatorTileService.requestSyncTile(this@ChatTranslatorService)
+                    }
+                    refreshBarLabels(currentSettings)
+
+                    val fromTitle = if (!detectedCode.isNullOrBlank()) {
+                        val dl = SupportedLanguages.resolve(detectedCode)
+                        "${dl.flag} ${dl.czechName} -> 🇨🇿 Čeština"
+                    } else {
+                        "🇨🇿 Překlad do češtiny (${outcome.usedModelId})"
+                    }
+
                     showIncomingPopupCard(
-                        headerTitle = "🇨🇿 Překlad do češtiny (${outcome.usedModelId})",
+                        headerTitle = fromTitle,
                         bodyText = outcome.translatedText
                     )
                 }
                 is TranslationOutcome.Error -> {
+                    refreshBarLabels(PlatformBridge.loadSettings())
                     Toast.makeText(this@ChatTranslatorService, outcome.message, Toast.LENGTH_LONG).show()
                 }
             }
@@ -625,28 +970,33 @@ class ChatTranslatorService : AccessibilityService() {
 
     private data class ScreenMessageItem(
         val text: String,
-        val bounds: Rect
+        val bounds: Rect,
+        val isIncoming: Boolean
     )
 
     private fun extractRecentIncomingMessages(): String {
         val rawItems = ArrayList<ScreenMessageItem>()
-        val topHeaderCutoff = dp(96)
-        val screenHeight = resources.displayMetrics.heightPixels
+        val topHeaderCutoff = dp(125)
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
 
         for (root in getApplicationRoots()) {
-            collectMessageTextNodes(root, topHeaderCutoff, screenHeight, rawItems)
+            collectMessageTextNodes(root, topHeaderCutoff, screenW, screenH, rawItems)
         }
         if (rawItems.isEmpty()) return ""
 
         val sorted = rawItems.sortedWith(compareBy<ScreenMessageItem> { it.bounds.top }.thenBy { it.bounds.left })
+        val incomingOnly = sorted.filter { it.isIncoming }
+        val chosenSource = if (incomingOnly.isNotEmpty()) incomingOnly else sorted
+
         val distinctMessages = ArrayList<String>()
-        for (item in sorted) {
+        for (item in chosenSource) {
             if (distinctMessages.none { it.equals(item.text, ignoreCase = true) }) {
                 distinctMessages.add(item.text)
             }
         }
 
-        val recent = distinctMessages.takeLast(4)
+        val recent = distinctMessages.takeLast(3)
         return if (recent.size == 1) {
             recent.first()
         } else {
@@ -657,6 +1007,7 @@ class ChatTranslatorService : AccessibilityService() {
     private fun collectMessageTextNodes(
         node: AccessibilityNodeInfo?,
         topCutoffPx: Int,
+        screenWidthPx: Int,
         screenHeightPx: Int,
         out: MutableList<ScreenMessageItem>
     ) {
@@ -672,13 +1023,19 @@ class ChatTranslatorService : AccessibilityService() {
             node.getBoundsInScreen(rect)
             val inChatBody = rect.top >= topCutoffPx && rect.bottom <= (screenHeightPx - dp(36))
             if (inChatBody && rect.width() >= dp(28) && !looksLikeTimestampOrStatus(rawText)) {
-                out.add(ScreenMessageItem(rawText, rect))
+                out.add(
+                    ScreenMessageItem(
+                        text = rawText,
+                        bounds = rect,
+                        isIncoming = isIncomingLeftAligned(rect, screenWidthPx)
+                    )
+                )
             }
         }
 
         val count = node.childCount
         for (i in 0 until count) {
-            collectMessageTextNodes(node.getChild(i), topCutoffPx, screenHeightPx, out)
+            collectMessageTextNodes(node.getChild(i), topCutoffPx, screenWidthPx, screenHeightPx, out)
         }
     }
 
@@ -699,7 +1056,7 @@ class ChatTranslatorService : AccessibilityService() {
         val ignoredLabels = setOf(
             "dnes", "včera", "today", "yesterday", "online", "píše...", "typing...",
             "doručeno", "přečteno", "odesláno", "nepřečtené zprávy", "unread messages",
-            "zpráva", "message", "textová zpráva", "rcs zpráva"
+            "zpráva", "message", "textová zpráva", "rcs zpráva", "mms"
         )
         return lower in ignoredLabels
     }
@@ -817,7 +1174,6 @@ class ChatTranslatorService : AccessibilityService() {
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply {
-            // Pokud je text velmi dlouhý, omezíme výšku karty
             if (bodyText.length > 320) {
                 height = maxScrollH
             }
@@ -858,5 +1214,148 @@ class ChatTranslatorService : AccessibilityService() {
         } catch (_: Throwable) {
         }
         popupView = null
+    }
+}
+
+private object OfflineForeignDetector {
+
+    private val czechSlovakUniqueChars = setOf('ě', 'ř', 'ů', 'ď', 'ť', 'ň', 'ľ', 'ĺ')
+
+    private val commonCzechWords = setOf(
+        "ahoj", "cau", "čau", "dobry", "dobrý", "dekuji", "děkuji", "diky", "díky",
+        "prosim", "prosím", "jsem", "jsme", "jste", "budu", "bude", "jedu", "prijedu",
+        "přijedu", "cekam", "čekám", "pred", "před", "domem", "nadrazi", "nádraží",
+        "letiste", "letiště", "kolik", "dnes", "zitra", "zítra", "vcera", "včera",
+        "muzu", "můžu", "muzeme", "můžeme", "potrebuji", "potřebuji", "roudnice",
+        "praha", "korun", "platba", "hotove", "hotově", "kartou", "jasne", "jasně",
+        "urcite", "určitě", "bohuzel", "bohužel", "nevadi", "nevadí", "poradku",
+        "pořádku", "nashledanou", "chvili", "chvíli", "dobrou", "hezky", "hezký",
+        "vecer", "večer", "rano", "ráno", "tady", "kdyz", "když", "nebo", "protoze",
+        "protože", "takze", "takže", "dobře", "dobre", "super", "zatim", "zatím"
+    )
+
+    private val neutralShortTokens = setOf(
+        "ok", "okay", "ano", "ne", "jo", "jj", "nn", "aha", "hm", "hmm", "dik",
+        "taxi", "sms", "mms", "rcs", "pin", "kod", "kód"
+    )
+
+    fun detectForeignLanguage(
+        context: Context,
+        headerTexts: List<String>,
+        incomingMessages: List<String>
+    ): String? {
+        // 1. Kontrola mezinárodní předvolby v hlavičce chatu (+49, +44, +48, +380 apod., kromě +420 a +421)
+        for (header in headerTexts) {
+            val prefixLang = PhonePrefixDetector.detectForeignLangFromText(header)
+            if (prefixLang != null) {
+                return prefixLang
+            }
+            if (header.contains("+420") || header.contains("+421")) {
+                // České/slovenské číslo v hlavičce -> pokračujeme jen pokud by zprávy samotné byly cizojazyčné
+                break
+            }
+        }
+
+        if (incomingMessages.isEmpty()) return null
+
+        // 2. Kontrola posledních příchozích zpráv (od nejnovější)
+        for (msg in incomingMessages.asReversed()) {
+            val scriptLang = detectNonLatinScript(msg)
+            if (scriptLang != null) return scriptLang
+
+            if (looksCzechOrNeutral(msg)) {
+                continue
+            }
+
+            val classified = classifyLatinMessageOffline(context, msg)
+            if (classified != null) {
+                return classified
+            }
+        }
+
+        return null
+    }
+
+    private fun detectNonLatinScript(text: String): String? {
+        var cyrillicCount = 0
+        var hasUkSpecific = false
+        var hasRuSpecific = false
+        var arabicCount = 0
+        var greekCount = 0
+        var hebrewCount = 0
+        var cjkCount = 0
+
+        for (ch in text) {
+            val lower = ch.lowercaseChar()
+            when {
+                ch in '\u0400'..'\u04FF' -> {
+                    cyrillicCount++
+                    if (lower == 'і' || lower == 'ї' || lower == 'є' || lower == 'ґ') hasUkSpecific = true
+                    if (lower == 'ы' || lower == 'ъ' || lower == 'э' || lower == 'ё') hasRuSpecific = true
+                }
+                ch in '\u0600'..'\u06FF' -> arabicCount++
+                ch in '\u0370'..'\u03FF' -> greekCount++
+                ch in '\u0590'..'\u05FF' -> hebrewCount++
+                ch in '\u4E00'..'\u9FFF' || ch in '\u3040'..'\u30FF' || ch in '\uAC00'..'\uD7AF' -> cjkCount++
+            }
+        }
+
+        return when {
+            cyrillicCount >= 2 -> when {
+                hasUkSpecific -> "uk"
+                hasRuSpecific -> "ru"
+                else -> "uk"
+            }
+            arabicCount >= 2 -> "ar"
+            greekCount >= 2 -> "el"
+            hebrewCount >= 2 -> "he"
+            cjkCount >= 2 -> "zh"
+            else -> null
+        }
+    }
+
+    private fun looksCzechOrNeutral(text: String): Boolean {
+        val lower = text.lowercase()
+        if (lower.any { it in czechSlovakUniqueChars }) return true
+
+        val words = lower
+            .split(Regex("[^\\p{L}]+"))
+            .filter { it.isNotEmpty() }
+
+        if (words.isEmpty()) return true
+        if (words.all { it in neutralShortTokens }) return true
+        if (words.any { it in commonCzechWords }) return true
+
+        val totalLetters = words.sumOf { it.length }
+        // Velmi krátké jednoslovné výkřiky v latince nepovažujeme automaticky za cizince
+        if (words.size == 1 && totalLetters < 9) return true
+        if (totalLetters < 7) return true
+
+        return false
+    }
+
+    private fun classifyLatinMessageOffline(context: Context, text: String): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return try {
+            val tcm = context.getSystemService(TextClassificationManager::class.java) ?: return null
+            val classifier = tcm.textClassifier
+            val request = TextLanguage.Request.Builder(text).build()
+            val response = classifier.detectLanguage(request)
+            if (response.localeHypothesisCount <= 0) return null
+
+            val topLocale: ULocale = response.getLocale(0)
+            val confidence = response.getConfidenceScore(topLocale)
+            val lang = topLocale.language.lowercase().substringBefore('-').substringBefore('_')
+
+            if (lang.isBlank() || lang == "und" || lang == "cs" || lang == "cz" || lang == "sk") {
+                null
+            } else if (confidence >= 0.72f) {
+                lang
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 }

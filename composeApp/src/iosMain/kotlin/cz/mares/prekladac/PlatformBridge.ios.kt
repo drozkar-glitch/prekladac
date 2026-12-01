@@ -48,6 +48,9 @@ actual object PlatformBridge {
                 ?: KnownChatApps.defaultEnabledPackages,
             showInAllApps = prefs.boolForKey("show_all_apps"),
             floatingBarEnabled = if (prefs.objectForKey("floating_enabled") == null) true else prefs.boolForKey("floating_enabled"),
+            barTriggerModeId = prefs.stringForKey("bar_trigger_mode") ?: BarTriggerMode.SMART_FOREIGN.id,
+            manualSessionActive = prefs.boolForKey("manual_session_active"),
+            autoSwitchReplyLang = if (prefs.objectForKey("auto_switch_reply") == null) true else prefs.boolForKey("auto_switch_reply"),
             autoCopyOutgoing = prefs.boolForKey("auto_copy"),
             toneStyleId = prefs.stringForKey("tone_style") ?: ToneStyle.NATURAL.id
         )
@@ -61,6 +64,9 @@ actual object PlatformBridge {
         prefs.setObject(settings.enabledPackages.joinToString(","), "enabled_pkgs")
         prefs.setBool(settings.showInAllApps, "show_all_apps")
         prefs.setBool(settings.floatingBarEnabled, "floating_enabled")
+        prefs.setObject(settings.barTriggerModeId, "bar_trigger_mode")
+        prefs.setBool(settings.manualSessionActive, "manual_session_active")
+        prefs.setBool(settings.autoSwitchReplyLang, "auto_switch_reply")
         prefs.setBool(settings.autoCopyOutgoing, "auto_copy")
         prefs.setObject(settings.toneStyleId, "tone_style")
     }
@@ -77,6 +83,7 @@ actual object PlatformBridge {
     actual fun openOverlaySettings() {}
     actual fun openAccessibilitySettings() {}
     actual fun openAppDetailsSettings() {}
+    actual fun requestAddQuickTile() {}
 
     actual fun copyToClipboard(label: String, text: String) {
         UIPasteboard.generalPasteboard.string = text
